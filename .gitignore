@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+build/
+*.so
+*.o
+.DS_Store
+.serena/
+*.log
+lg_keys.json
+samsung_tokens.json
+dist/
+
+# Android build output and signing files
+android/build/
+*.apk
+*.idsig
+*.keystore

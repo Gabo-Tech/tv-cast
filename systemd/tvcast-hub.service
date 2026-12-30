@@ -1,0 +1,16 @@
+[Unit]
+Description=TV Cast control hub (port 8990)
+After=network-online.target hezarfen-daemon.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+KillMode=process
+ExecStart=%h/.local/bin/tv-cast-hub
+Restart=always
+RestartSec=2
+Environment=DISPLAY=:0
+Environment=PATH=%h/.local/bin:%h/Android/Sdk/platform-tools:/usr/local/bin:/usr/bin:/bin
+
+[Install]
+WantedBy=default.target

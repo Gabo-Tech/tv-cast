@@ -1,0 +1,13 @@
+[Unit]
+Description=Publish the TV Cast name tvcast.local
+After=network-online.target avahi-daemon.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/tvcast-mdns
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target

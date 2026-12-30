@@ -1,0 +1,285 @@
+#!/usr/bin/env python3
+"""TV Cast - small desktop window to send the laptop screen (and the phone) to the Samsung TV."""
+import os
+import re
+import signal
+import subprocess
+import threading
+from importlib.machinery import SourceFileLoader
+
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk, GLib
+
+HOME = os.path.expanduser("~")
+tvcast = SourceFileLoader("tvcast", os.path.join(HOME, ".local/bin/tv-cast")).load_module()
+PIDFILE = os.path.join(HOME, ".cache", "tv-cast-phone.pid")
+PHONE_HINTS = tuple(
+    h for h in (os.environ.get("TV_PHONE_SERIAL", ""), "Pixel_9a", "Pixel 9a", "tegu") if h
+)
+
+
+def adb(*args, timeout=8):
+    try:
+        return subprocess.run(["adb", *args], capture_output=True, text=True, timeout=timeout).stdout
+    except Exception:
+        return ""
+
+
+def find_phone_serial():
+    out = adb("devices", "-l")
+    lines = [l.strip() for l in out.splitlines()[1:] if l.strip().endswith("device") or " device " in l]
+    for hint in PHONE_HINTS:
+        for l in lines:
+            if hint in l:
+                return l.split()[0]
+    # Try connecting the phone's mDNS adb service, then look again.
+    mdns = adb("mdns", "services", timeout=5)
+    for l in mdns.splitlines():
+        if "_adb-tls-connect._tcp" in l:
+            addr = l.split()[-1]
+            adb("connect", addr, timeout=5)
+    lines = [l.strip() for l in adb("devices", "-l").splitlines()[1:] if l.strip().endswith("device") or " device " in l]
+    for hint in PHONE_HINTS:
+        for l in lines:
+            if hint in l:
+                return l.split()[0]
+    return ""
+
+
+def phone_pid():
+    try:
+        with open(PIDFILE) as f:
+            pid = int(f.read().strip())
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            if b"scrcpy" in f.read():
+                return pid
+    except Exception:
+        pass
+    return 0
+
+
+class Window(Gtk.Window):
+    def __init__(self):
+        super().__init__(title="TV Cast")
+        self.set_border_width(18)
+        self.set_default_size(480, 380)
+        self.set_icon_name("video-display")
+        self.tv_ip = ""
+        self.busy = False
+        self.polling = False
+        self.casting = False
+        self.mode = "mirror"
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        self.add(box)
+
+        title = Gtk.Label(label="Cast to the TV", xalign=0)
+        title.set_markup("<span size='x-large' weight='bold'>Cast to the TV</span>")
+        box.pack_start(title, False, False, 0)
+
+        sub = Gtk.Label(label="Finds your Samsung TV on this Wi-Fi by itself.", xalign=0)
+        sub.set_line_wrap(True)
+        sub.set_opacity(0.7)
+        box.pack_start(sub, False, False, 0)
+
+        grid = Gtk.Grid(column_spacing=18, row_spacing=8)
+        box.pack_start(grid, False, False, 6)
+        self.tv_state = Gtk.Label(label="Checking…", xalign=0)
+        self.tv_state.set_markup("<span weight='bold'>Checking…</span>")
+        self.phone_state = Gtk.Label(label="Checking…", xalign=0)
+        grid.attach(Gtk.Label(label="TV screen:", xalign=1), 0, 0, 1, 1)
+        grid.attach(self.tv_state, 1, 0, 1, 1)
+        grid.attach(Gtk.Label(label="Phone mirror:", xalign=1), 0, 1, 1, 1)
+        grid.attach(self.phone_state, 1, 1, 1, 1)
+
+        mode_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        mode_row.pack_start(Gtk.Label(label="Send:", xalign=0), False, False, 0)
+        self.radio_mirror = Gtk.RadioButton.new_with_label_from_widget(None, "Laptop screen")
+        self.radio_mirror.set_active(True)
+        self.radio_mirror.connect("toggled", self.on_mode_toggled)
+        self.radio_extend = Gtk.RadioButton.new_with_label_from_widget(self.radio_mirror, "2nd Screen (Extend)")
+        self.radio_extend.connect("toggled", self.on_mode_toggled)
+        mode_row.pack_start(self.radio_mirror, False, False, 0)
+        mode_row.pack_start(self.radio_extend, False, False, 0)
+        box.pack_start(mode_row, False, False, 0)
+
+        self.tv_btn = Gtk.Button(label="Start screen on TV")
+        self.tv_btn.get_style_context().add_class("suggested-action")
+        self.tv_btn.connect("clicked", self.on_tv_clicked)
+        box.pack_start(self.tv_btn, False, False, 6)
+
+        self.phone_btn = Gtk.Button(label="Show phone on laptop")
+        self.phone_btn.connect("clicked", self.on_phone_clicked)
+        box.pack_start(self.phone_btn, False, False, 0)
+
+        note = Gtk.Label(xalign=0)
+        note.set_line_wrap(True)
+        note.set_markup("<small>Laptop screen copies the whole laptop screen to the TV. 2nd Screen (Extend) shows a separate second screen on the TV; drag windows to it. The phone mirror opens in a small window on the laptop, so it shows on the TV too.</small>")
+        note.set_opacity(0.65)
+        box.pack_start(note, False, False, 0)
+
+        self.connect("destroy", Gtk.main_quit)
+        self.start_poll()
+        threading.Thread(target=self.find_tv, daemon=True).start()
+
+    # ---------- helpers ----------
+    def set_busy(self, busy, message=""):
+        self.busy = busy
+        self.tv_btn.set_sensitive(not busy)
+        self.phone_btn.set_sensitive(not busy)
+        self.radio_mirror.set_sensitive(not busy and not self.casting)
+        self.radio_extend.set_sensitive(not busy and not self.casting)
+        if message:
+            self.tv_state.set_markup(f"<span weight='bold'>{GLib.markup_escape_text(message)}</span>")
+
+    def discover_tv_ip(self):
+        ip = tvcast.find_tv()
+        if ip:
+            return ip
+        out = tvcast.dbus("GetDevices", timeout=6)
+        for m in re.finditer(r"\{'id': <'([^']+)'>, 'name': <'([^']+)'>, 'brand': <'([^']+)'>, 'protocol': <'([^']+)'>, 'address': <'([^']+)'>", out):
+            if m.group(3) == "Samsung" and m.group(4) in ("tizen", "dlna"):
+                return m.group(5)
+        return tvcast.find_tv()
+
+    def find_tv(self):
+        ip = self.discover_tv_ip()
+        self.tv_ip = ip
+        if not ip:
+            GLib.idle_add(self.tv_state.set_markup, "<span weight='bold'>Not found</span>")
+            GLib.idle_add(lambda: self.tv_state.set_tooltip_text("Turn the TV on, then click Start."))
+
+    def refresh(self):
+        try:
+            st = tvcast.dbus("GetState", timeout=5)
+            hs = re.search(r"'status': <'([^']*)'", st)
+            status = hs.group(1) if hs else "unknown"
+            tstate = ""
+            if self.tv_ip:
+                try:
+                    r = tvcast.soap(self.tv_ip, "GetTransportInfo", "<InstanceID>0</InstanceID>")
+                    m = re.search(r"<CurrentTransportState>([^<]+)", r)
+                    tstate = (m.group(1) if m else "").strip()
+                except Exception:
+                    tstate = "OFF"
+            casting = status == "casting" and tstate == "PLAYING"
+            if status == "casting":
+                mm = re.search(r"'selected_monitor': <'([^']*)'", st)
+                self.mode = "extend" if (mm and mm.group(1) == "extend-ws2") else "mirror"
+            if casting:
+                tv_text = "PLAYING (Extend)" if self.mode == "extend" else "PLAYING"
+            elif status == "casting":
+                tv_text = "Starting…"
+            elif not self.tv_ip:
+                tv_text = "TV not found"
+            elif tstate == "PLAYING":
+                tv_text = "PLAYING (phone)"
+            elif tstate == "OFF":
+                tv_text = "Off"
+            else:
+                tv_text = "Stopped"
+            GLib.idle_add(self.apply_state, tv_text, casting, bool(phone_pid()))
+        finally:
+            self.polling = False
+        return False
+
+    def on_mode_toggled(self, _btn):
+        self.mode = "extend" if self.radio_extend.get_active() else "mirror"
+
+    def apply_state(self, tv_text, casting, phone_on):
+        self.casting = casting
+        self.tv_state.set_markup(f"<span weight='bold'>{GLib.markup_escape_text(tv_text)}</span>")
+        self.radio_mirror.set_sensitive(not self.busy and not casting)
+        self.radio_extend.set_sensitive(not self.busy and not casting)
+        if not casting:
+            self.mode = "extend" if self.radio_extend.get_active() else "mirror"
+        sc = self.tv_btn.get_style_context()
+        if casting:
+            self.tv_btn.set_label("Stop screen on TV")
+            sc.remove_class("suggested-action")
+            sc.add_class("destructive-action")
+        else:
+            self.tv_btn.set_label("Start screen on TV")
+            sc.remove_class("destructive-action")
+            sc.add_class("suggested-action")
+        if phone_on:
+            self.phone_state.set_markup("<span weight='bold'>On</span>")
+            self.phone_btn.set_label("Stop phone mirror")
+        else:
+            self.phone_state.set_markup("Off")
+            self.phone_btn.set_label("Show phone on laptop")
+        return False
+
+    def start_poll(self):
+        def tick():
+            if not self.polling and not self.busy:
+                self.polling = True
+                threading.Thread(target=self.refresh, daemon=True).start()
+            return True
+        GLib.timeout_add(2500, tick)
+
+    # ---------- actions ----------
+    def work(self, fn, msg):
+        def run():
+            try:
+                fn()
+            except Exception as e:
+                GLib.idle_add(self.tv_state.set_markup, f"<span weight='bold'>{GLib.markup_escape_text(str(e))}</span>")
+            finally:
+                GLib.idle_add(self.set_busy, False)
+                GLib.idle_add(self._force_refresh)
+        self.set_busy(True, msg)
+        threading.Thread(target=run, daemon=True).start()
+
+    def _force_refresh(self):
+        if not self.polling:
+            self.polling = True
+            threading.Thread(target=self.refresh, daemon=True).start()
+
+    def on_tv_clicked(self, _btn):
+        if self.tv_btn.get_label() == "Stop screen on TV":
+            self.work(lambda: tvcast.stop(self.tv_ip), "Stopping…")
+        else:
+            def start():
+                if not self.tv_ip:
+                    self.tv_ip = self.discover_tv_ip()
+                if not self.tv_ip:
+                    raise RuntimeError("TV not found. Turn the TV on first.")
+                mode = "extend" if self.radio_extend.get_active() else "mirror"
+                self.mode = mode
+                tvcast.start(self.tv_ip, mode)
+            self.work(start, "Starting…")
+
+    def on_phone_clicked(self, _btn):
+        if phone_pid():
+            def stop():
+                pid = phone_pid()
+                if pid:
+                    try:
+                        os.kill(pid, signal.SIGTERM)
+                    except Exception:
+                        pass
+                    try:
+                        os.remove(PIDFILE)
+                    except OSError:
+                        pass
+            self.work(stop, "Stopping phone mirror…")
+        else:
+            def start():
+                serial = find_phone_serial()
+                if not serial:
+                    raise RuntimeError("Phone not connected. Turn on Wireless debugging in Developer options.")
+                proc = subprocess.Popen(
+                    ["scrcpy", "-s", serial, "--window-title=Phone"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    start_new_session=True)
+                with open(PIDFILE, "w") as f:
+                    f.write(str(proc.pid))
+            self.work(start, "Starting phone mirror…")
+
+
+if __name__ == "__main__":
+    win = Window()
+    win.show_all()
+    Gtk.main()

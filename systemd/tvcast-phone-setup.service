@@ -1,0 +1,13 @@
+[Unit]
+Description=Install TV Cast on the phone when ADB is available
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/tvcast-phone-setup
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

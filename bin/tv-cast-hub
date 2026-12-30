@@ -1,0 +1,1772 @@
+#!/usr/bin/env python3
+"""Always-on TV Cast hub.
+
+Listens on port 8990 and serves a small remote page at http://tvcast.local:8990
+One tap actions:
+  - laptop screen mirror, 2nd screen (Extend)
+  - tablet or phone screen on the TV (adb + scrcpy window parked on the 2nd screen)
+  - show/hide 2nd screen area, stop TV
+The Samsung TV address is remembered by tv-cast, so no IP lookup is needed.
+"""
+import contextlib
+import io
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+import traceback
+import urllib.parse
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from importlib.machinery import SourceFileLoader
+
+from Xlib import X, display as XDisplay
+
+HOME = os.path.expanduser("~")
+PORT = 8990
+PID_DIR = os.path.join(HOME, ".cache", "tv-cast-hub")
+tvcast = SourceFileLoader("tvcast", os.path.join(HOME, ".local/bin/tv-cast")).load_module()
+
+ADB = shutil.which("adb") or os.path.join(HOME, "Android/Sdk/platform-tools/adb")
+SCRCPY = shutil.which("scrcpy") or os.path.join(HOME, ".local/bin/scrcpy")
+XENV = os.environ.copy()
+XENV.setdefault("DISPLAY", ":0")
+_GDM_AUTH = f"/run/user/{os.getuid()}/gdm/Xauthority"
+if not XENV.get("XAUTHORITY") and os.path.exists(_GDM_AUTH):
+    XENV["XAUTHORITY"] = _GDM_AUTH
+os.environ.setdefault("DISPLAY", XENV["DISPLAY"])
+os.environ.setdefault("XAUTHORITY", XENV["XAUTHORITY"])
+
+_SKIP_WIN_TYPES = (
+    "_NET_WM_WINDOW_TYPE_DOCK",
+    "_NET_WM_WINDOW_TYPE_DESKTOP",
+    "_NET_WM_WINDOW_TYPE_MENU",
+    "_NET_WM_WINDOW_TYPE_DROPDOWN_MENU",
+    "_NET_WM_WINDOW_TYPE_POPUP_MENU",
+    "_NET_WM_WINDOW_TYPE_TOOLTIP",
+    "_NET_WM_WINDOW_TYPE_NOTIFICATION",
+    "_NET_WM_WINDOW_TYPE_COMBO",
+    "_NET_WM_WINDOW_TYPE_DND",
+)
+
+DEVICES = {
+    "tablet": {
+        "label": "Tablet",
+        "hints": tuple(
+            h for h in (os.environ.get("TV_TABLET_SERIAL", ""), "Pixel_Tablet", "Pixel Tablet", "tangorpro") if h
+        ),
+        "title": "TVCast Tablet",
+    },
+    "phone": {
+        "label": "Phone",
+        "hints": tuple(
+            h for h in (os.environ.get("TV_PHONE_SERIAL", ""), "Pixel_9a", "Pixel 9a", "tegu") if h
+        ),
+        "title": "TVCast Phone",
+    },
+}
+ACTIONS = ("computer", "extend", "tablet", "phone", "stop", "show", "hide", "parking")
+ACTION_LOCK = threading.Lock()
+LAYOUT_LOCK = threading.Lock()
+PARKED_FILE = os.path.join(HOME, ".cache", "hezarfen-cast-parked.json")
+UNPARK_FILE = os.path.join(HOME, ".cache", "hezarfen-cast-unpark.json")
+PARK_FILE = os.path.join(HOME, ".cache", "hezarfen-cast-park.json")
+TRAY_FILE = os.path.join(PID_DIR, "tray.json")
+LAYOUT_FILE = os.path.join(HOME, ".cache", "hezarfen-cast-layout.json")
+MOUSE_FILE = os.path.join(HOME, ".cache", "hezarfen-cast-mouse.json")
+MOUSE_STATE_FILE = os.path.join(HOME, ".cache", "hezarfen-cast-mouse-state.json")
+LAYOUT_MODES = ("auto", "side", "stack")
+TRAY_SCRIPT = os.path.join(HOME, ".local", "bin", "tv-cast-parking")
+
+
+class HubError(Exception):
+    pass
+
+
+# ---------------------------------------------------------------- helpers ----
+def run(cmd, timeout=16, env=None):
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
+
+
+def adb(*args, timeout=10):
+    try:
+        return run([ADB, *args], timeout=timeout).stdout
+    except Exception:
+        return ""
+
+
+def online_devices():
+    out = adb("devices", "-l", timeout=8)
+    devs = []
+    for line in out.splitlines()[1:]:
+        parts = line.split()
+        if len(parts) >= 2 and parts[1] == "device":
+            devs.append({"serial": parts[0], "line": line})
+    return devs
+
+
+def connect_adb_mdns():
+    """Connect wireless-debugging devices announced by mDNS."""
+    try:
+        mdns = adb("mdns", "services", timeout=5)
+    except Exception:
+        return
+    seen = set()
+    for line in mdns.splitlines():
+        is_tls = "_adb-tls-connect._tcp" in line
+        # Legacy _adb._tcp: only for the phone (skip the tablet's duplicate entry).
+        low_line = line.lower()
+        is_phone_legacy = "_adb._tcp" in low_line and any(
+            h.lower() in low_line for h in DEVICES["phone"]["hints"]
+        )
+        if not (is_tls or is_phone_legacy):
+            continue
+        parts = line.split()
+        if not parts:
+            continue
+        addr = parts[-1]
+        if addr in seen or ":" not in addr:
+            continue
+        seen.add(addr)
+        try:
+            adb("connect", addr, timeout=6)
+        except Exception:
+            pass
+    if seen:
+        time.sleep(0.6)
+
+
+def _match_device(devs, kind):
+    hints = [h.lower() for h in DEVICES[kind]["hints"]]
+    hits = []
+    for d in devs:
+        low = d["line"].lower()
+        if any(h in low for h in hints):
+            # Prefer a plain USB serial over a network address.
+            pref = 0 if (":" not in d["serial"] and "_adb" not in d["serial"]) else 1
+            hits.append((pref, d["serial"]))
+    hits.sort()
+    return hits[0][1] if hits else ""
+
+
+def find_serial(kind, allow_connect=True):
+    serial = _match_device(online_devices(), kind)
+    if serial:
+        return serial
+    if allow_connect:
+        connect_adb_mdns()
+        serial = _match_device(online_devices(), kind)
+    return serial
+
+
+def pidfile(kind):
+    return os.path.join(PID_DIR, kind + ".pid")
+
+
+def logfile(kind):
+    return os.path.join(PID_DIR, kind + ".log")
+
+
+def scrcpy_pid(kind):
+    try:
+        with open(pidfile(kind)) as f:
+            pid = int(f.read().strip())
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            cmd = f.read()
+        if b"scrcpy" in cmd and DEVICES[kind]["title"].encode() in cmd:
+            return pid
+    except Exception:
+        pass
+    return 0
+
+
+def stop_device(kind):
+    pid = scrcpy_pid(kind)
+    if pid:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except Exception:
+            pass
+        for _ in range(25):
+            try:
+                os.kill(pid, 0)
+            except OSError:
+                break
+            time.sleep(0.1)
+        else:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except Exception:
+                pass
+    for p in (pidfile(kind),):
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+
+
+def stop_all_devices():
+    for kind in DEVICES:
+        stop_device(kind)
+
+
+def _read_json(path):
+    try:
+        with open(path) as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _boot_id():
+    try:
+        with open("/proc/sys/kernel/random/boot_id") as f:
+            return f.read().strip()
+    except Exception:
+        return ""
+
+
+def tray_pid():
+    try:
+        with open(pidfile("parking")) as f:
+            pid = int(f.read().strip())
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            cmd = f.read()
+        if b"tv-cast-parking" in cmd:
+            return pid
+    except Exception:
+        pass
+    return 0
+
+
+def ensure_tray():
+    """Start the TV Parking panel and wait for its window."""
+    if tray_pid() or find_window("TV Parking"):
+        return
+    if not os.path.exists(TRAY_SCRIPT):
+        return
+    os.makedirs(PID_DIR, exist_ok=True)
+    lf = open(logfile("parking"), "w")
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, TRAY_SCRIPT], stdin=subprocess.DEVNULL, stdout=lf,
+            stderr=subprocess.STDOUT, start_new_session=True, env=XENV,
+        )
+    finally:
+        lf.close()
+    with open(pidfile("parking"), "w") as f:
+        f.write(str(proc.pid))
+    for _ in range(25):
+        time.sleep(0.1)
+        if find_window("TV Parking") or proc.poll() is not None:
+            break
+
+
+def stop_tray():
+    pid = tray_pid()
+    if pid:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except Exception:
+            pass
+        for _ in range(15):
+            try:
+                os.kill(pid, 0)
+            except OSError:
+                break
+            time.sleep(0.1)
+        else:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except Exception:
+                pass
+    for p in (pidfile("parking"), TRAY_FILE):
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+
+
+def extend_active(info=None):
+    if info is None:
+        info = daemon_state()
+    return info.get("status") == "casting" and info.get("monitor") == "extend-ws2"
+
+
+def parked_windows(info=None):
+    """Return the TV windows the compositor is showing right now."""
+    if not extend_active(info):
+        return []
+    data = _read_json(PARKED_FILE)
+    if not data:
+        return []
+    boot = data.get("boot_id")
+    if boot is not None and boot != _boot_id():
+        try:
+            os.remove(PARKED_FILE)
+        except OSError:
+            pass
+        return []
+    out = []
+    for w in data.get("windows") or []:
+        try:
+            wid = int(w.get("id"))
+        except Exception:
+            continue
+        dev = w.get("device") or ""
+        title = w.get("title") or "Window"
+        if dev == "tablet":
+            title = "Tablet mirror"
+        elif dev == "phone":
+            title = "Phone mirror"
+        out.append({"id": wid, "title": title, "device": dev})
+    return out
+
+
+def mouse_on_tv():
+    """Return True when the compositor reports that the mouse is on the TV."""
+    if not extend_active():
+        return False
+    data = _read_json(MOUSE_STATE_FILE) or {}
+    return bool(data.get("on_tv"))
+
+
+def set_mouse_mode(on_tv):
+    """Ask the compositor to move the mouse to the TV or back to the laptop."""
+    if not extend_active():
+        raise HubError("The TV is not in 2nd screen mode.")
+    if on_tv and not parked_windows():
+        raise HubError("Put a window on the TV first.")
+    target = bool(on_tv)
+    if mouse_on_tv() == target:
+        if target:
+            return "Mouse is on the TV. Drag edges to resize. Press Esc to return."
+        return "Mouse is already on the laptop."
+    action = "tv" if target else "laptop"
+    try:
+        os.makedirs(os.path.dirname(MOUSE_FILE), exist_ok=True)
+        tmp = MOUSE_FILE + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump({"action": action}, f)
+        os.replace(tmp, MOUSE_FILE)
+    except Exception as e:
+        raise HubError("Could not move the mouse: " + str(e))
+    deadline = time.time() + (2.5 if target else 1.2)
+    while time.time() < deadline:
+        if mouse_on_tv() == target:
+            break
+        time.sleep(0.1)
+    if mouse_on_tv() != target:
+        try:
+            os.remove(MOUSE_FILE)
+        except OSError:
+            pass
+        if target:
+            raise HubError("The mouse did not move to the TV. Try again.")
+        raise HubError("The mouse did not return to the laptop. Press Esc on the laptop.")
+    if target:
+        return "Mouse is on the TV. Drag edges to resize. Press Esc to return."
+    return "Mouse is back on the laptop."
+
+
+def read_layout():
+    data = _read_json(LAYOUT_FILE) or {}
+    mode = data.get("mode") if data.get("mode") in LAYOUT_MODES else "auto"
+    order = []
+    for raw in data.get("order") or []:
+        try:
+            wid = int(raw)
+        except Exception:
+            continue
+        if wid >= 0 and wid not in order:
+            order.append(wid)
+    rects = {}
+    raw_rects = data.get("rects")
+    if isinstance(raw_rects, dict):
+        for raw_wid, raw_rect in raw_rects.items():
+            try:
+                wid = int(raw_wid)
+            except Exception:
+                continue
+            if wid < 0:
+                continue
+            if not isinstance(raw_rect, (list, tuple)) or len(raw_rect) != 4:
+                continue
+            try:
+                rect = [int(v) for v in raw_rect]
+            except Exception:
+                continue
+            if rect[2] > 0 and rect[3] > 0:
+                rects[wid] = rect
+    return {"mode": mode, "order": order, "rects": rects}
+
+
+def layout_windows(windows, layout=None):
+    """Return TV windows in tile order."""
+    layout = layout or read_layout()
+    by_id = {int(w["id"]): w for w in windows}
+    out = []
+    seen = set()
+    for raw in layout.get("order") or []:
+        try:
+            wid = int(raw)
+        except Exception:
+            continue
+        if wid in by_id and wid not in seen:
+            out.append(by_id[wid])
+            seen.add(wid)
+    out.extend(w for w in windows if int(w["id"]) not in seen)
+    return out
+
+
+def write_layout(layout):
+    try:
+        os.makedirs(os.path.dirname(LAYOUT_FILE), exist_ok=True)
+        tmp = LAYOUT_FILE + ".tmp"
+        out = {"mode": layout["mode"], "order": list(layout["order"])}
+        rects = layout.get("rects") or {}
+        if isinstance(rects, dict) and rects:
+            out["rects"] = {
+                str(int(wid)): [int(v) for v in rect]
+                for wid, rect in rects.items()
+            }
+        with open(tmp, "w") as f:
+            json.dump(out, f)
+        os.replace(tmp, LAYOUT_FILE)
+    except Exception as e:
+        raise HubError("Could not save the tile layout: " + str(e))
+
+
+def prune_layout(windows):
+    """Drop saved tile order and sizes for windows no longer on the TV."""
+    layout = read_layout()
+    keep = {int(w["id"]) for w in windows}
+    order = [wid for wid in layout["order"] if wid in keep]
+    rects = {
+        wid: rect for wid, rect in (layout.get("rects") or {}).items()
+        if wid in keep
+    }
+    if order == layout["order"] and rects == layout.get("rects"):
+        return layout
+    layout = {"mode": layout["mode"], "order": order, "rects": rects}
+    with LAYOUT_LOCK:
+        try:
+            write_layout(layout)
+        except HubError:
+            pass
+    return layout
+
+
+def set_layout(mode=None, order=None):
+    cur = read_layout()
+    new_mode = cur["mode"]
+    new_order = list(cur["order"])
+    if mode is not None:
+        mode = str(mode).strip().lower()
+        if mode not in LAYOUT_MODES:
+            raise HubError("Unknown tile layout.")
+        new_mode = mode
+    if order is not None:
+        parts = order.split(",") if isinstance(order, str) else list(order)
+        ids = []
+        for part in parts:
+            raw = str(part).strip()
+            if not raw:
+                continue
+            try:
+                wid = int(raw)
+            except Exception:
+                raise HubError("Bad tile order.")
+            if wid < 0:
+                raise HubError("Bad tile order.")
+            if wid not in ids:
+                ids.append(wid)
+        new_order = ids
+    new_layout = {"mode": new_mode, "order": new_order, "rects": {}}
+    with LAYOUT_LOCK:
+        write_layout(new_layout)
+    if order is not None:
+        message = "Tile order updated."
+    else:
+        labels = {"auto": "Auto", "side": "Side by side", "stack": "Stacked"}
+        message = "Tiles: " + labels[new_mode] + "."
+    return new_layout, message
+
+
+def laptop_windows(exclude_ids=None):
+    """Return normal, visible windows the compositor can park right now."""
+    exclude = set(exclude_ids or [])
+    try:
+        d = XDisplay.Display(os.environ.get("DISPLAY", ":0"))
+    except Exception:
+        return []
+    try:
+        try:
+            d.set_error_handler(lambda *args: None)
+        except Exception:
+            pass
+        root = d.screen().root
+        atom = d.intern_atom
+
+        def root_prop(name):
+            try:
+                p = root.get_full_property(atom(name), X.AnyPropertyType)
+                return list(p.value) if p and p.value is not None else []
+            except Exception:
+                return []
+
+        dp = root_prop("_NET_CURRENT_DESKTOP")
+        desk = int(dp[0]) if dp else 0
+        clients = root_prop("_NET_CLIENT_LIST_STACKING") or root_prop("_NET_CLIENT_LIST")
+        a_state = atom("_NET_WM_STATE")
+        a_desktop = atom("_NET_WM_DESKTOP")
+        a_name = atom("_NET_WM_NAME")
+        a_type = atom("_NET_WM_WINDOW_TYPE")
+        a_hidden = atom("_NET_WM_STATE_HIDDEN")
+        a_full = atom("_NET_WM_STATE_FULLSCREEN")
+        a_max_h = atom("_NET_WM_STATE_MAXIMIZED_HORZ")
+        a_max_v = atom("_NET_WM_STATE_MAXIMIZED_VERT")
+        a_skip = atom("_NET_WM_STATE_SKIP_TASKBAR")
+        skip_types = {atom(n) for n in _SKIP_WIN_TYPES}
+        found = []
+        for raw in clients:
+            try:
+                wid = int(raw)
+                if wid in exclude:
+                    continue
+                win = d.create_resource_object("window", wid)
+                if win.get_attributes().map_state != X.IsViewable:
+                    continue
+                wd = win.get_full_property(a_desktop, X.AnyPropertyType)
+                if wd and wd.value is not None and int(wd.value[0]) != desk:
+                    continue
+                typ = win.get_full_property(a_type, X.AnyPropertyType)
+                if typ and typ.value is not None and (set(typ.value) & skip_types):
+                    continue
+                st = win.get_full_property(a_state, X.AnyPropertyType)
+                states = set(st.value) if st and st.value is not None else set()
+                if states & {a_hidden, a_full, a_skip}:
+                    continue
+                if a_max_h in states and a_max_v in states:
+                    continue
+                nm = win.get_full_property(a_name, X.AnyPropertyType)
+                title = ""
+                if nm and nm.value is not None:
+                    raw_title = nm.value
+                    if isinstance(raw_title, bytes):
+                        title = raw_title.decode("utf-8", "replace")
+                    else:
+                        title = str(raw_title)
+                if not title:
+                    try:
+                        title = win.get_wm_name() or ""
+                    except Exception:
+                        title = ""
+                title = " ".join(str(title).split())
+                if not title:
+                    continue
+                low = title.lower()
+                if title in ("TV Parking", "HezarfenExtendedScreen"):
+                    continue
+                if low.startswith("tvcast tablet") or low.startswith("tvcast phone"):
+                    continue
+                found.append({"id": wid, "title": title[:100]})
+            except Exception:
+                continue
+        found.sort(key=lambda w: w["title"].lower())
+        return found[:20]
+    finally:
+        try:
+            d.close()
+        except Exception:
+            pass
+
+
+def park_windows(wids):
+    """Send laptop windows to the TV through the compositor's request file."""
+    if not extend_active():
+        raise HubError("The TV is not in 2nd screen mode.")
+    parked = parked_windows()
+    parked_ids = {e["id"] for e in parked}
+    laptop = {e["id"]: e for e in laptop_windows(parked_ids)}
+    selected = []
+    for raw in wids:
+        try:
+            wid = int(raw)
+        except Exception:
+            continue
+        if wid in parked_ids:
+            continue
+        e = laptop.get(wid)
+        if e is not None:
+            selected.append(e)
+    if not selected:
+        if any(int(w) in parked_ids for w in wids if str(w).lstrip("-").isdigit()):
+            return "That window is already on the TV."
+        raise HubError("That window is not on the laptop desktop anymore.")
+    ids = [e["id"] for e in selected]
+    try:
+        os.makedirs(os.path.dirname(PARK_FILE), exist_ok=True)
+        tmp = PARK_FILE + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump({"windows": [{"id": e["id"], "title": e["title"]} for e in selected]}, f)
+        os.replace(tmp, PARK_FILE)
+    except Exception as e:
+        raise HubError("Could not put the window on the TV: " + str(e))
+    deadline = time.time() + 3.5
+    while time.time() < deadline:
+        cur = {e["id"] for e in parked_windows()}
+        if all(i in cur for i in ids):
+            break
+        time.sleep(0.1)
+    else:
+        try:
+            os.remove(PARK_FILE)
+        except OSError:
+            pass
+        raise HubError("That window did not go on the TV. Try dragging it onto the TV area.")
+    if len(selected) == 1:
+        return f"{selected[0]['title']} is on the TV."
+    return "Windows are on the TV."
+
+
+def unpark_windows(wids):
+    """Unpark selected TV windows (None means every parked window)."""
+    if not extend_active():
+        return "The TV is not in 2nd screen mode."
+    entries = parked_windows()
+    if not entries:
+        return "No TV windows to unpark."
+    if wids is None:
+        selected = entries
+    else:
+        wanted = set(int(w) for w in wids)
+        selected = [e for e in entries if e["id"] in wanted]
+    if not selected:
+        return "That TV window is already unparked."
+    devs = [e for e in selected if e["device"]]
+    normals = [e["id"] for e in selected if not e["device"]]
+    for e in devs:
+        if e["device"] in DEVICES:
+            stop_device(e["device"])
+    if normals:
+        try:
+            os.makedirs(os.path.dirname(UNPARK_FILE), exist_ok=True)
+            tmp = UNPARK_FILE + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump({"ids": normals}, f)
+            os.replace(tmp, UNPARK_FILE)
+        except Exception as e:
+            raise HubError("Could not unpark: " + str(e))
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            cur = {e["id"] for e in parked_windows()}
+            if not any(i in cur for i in normals):
+                break
+            time.sleep(0.1)
+        else:
+            try:
+                os.remove(UNPARK_FILE)
+            except OSError:
+                pass
+            raise HubError("The TV window did not unpark. Try again.")
+    if devs:
+        devids = {e["id"] for e in devs}
+        deadline = time.time() + 1.8
+        while time.time() < deadline:
+            cur = {e["id"] for e in parked_windows()}
+            if not any(i in cur for i in devids):
+                break
+            time.sleep(0.1)
+    if len(selected) == 1:
+        e = selected[0]
+        if e["device"] == "tablet":
+            return "Tablet is off the TV."
+        if e["device"] == "phone":
+            return "Phone is off the TV."
+        return f"Unparked {e['title']}."
+    return "All TV windows are unparked."
+
+
+def clean_text(text):
+    text = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", text or "")
+    return " ".join(text.split())
+
+
+def xdo(*args, timeout=4):
+    try:
+        return run(["xdotool", *args], timeout=timeout, env=XENV).stdout.strip()
+    except Exception:
+        return ""
+
+
+def canvas_window():
+    """Return (x, y, w, h) of the 2nd Screen canvas, or None."""
+    wid = tvcast.canvas_wid()
+    if not wid:
+        return None
+    try:
+        out = run(["xwininfo", "-id", wid], timeout=3, env=XENV).stdout
+    except Exception:
+        return None
+    g = {}
+    for line in out.splitlines():
+        for key in ("Absolute upper-left X", "Absolute upper-left Y", "Width", "Height"):
+            if key in line:
+                try:
+                    g[key] = int(line.split(":", 1)[1].strip())
+                except ValueError:
+                    pass
+    if len(g) != 4:
+        return None
+    return (g["Absolute upper-left X"], g["Absolute upper-left Y"],
+            g["Width"], g["Height"])
+
+
+def wait_canvas(timeout=7.0):
+    end = time.time() + timeout
+    while time.time() < end:
+        rect = canvas_window()
+        if rect and rect[2] > 100 and rect[3] > 100:
+            return rect
+        time.sleep(0.25)
+    raise HubError("The 2nd screen area did not start. Try again.")
+
+
+def find_window(title):
+    out = xdo("search", "--onlyvisible", "--name", "^" + re.escape(title) + "$")
+    ids = [x for x in out.splitlines() if x.strip().isdigit()]
+    return int(ids[-1]) if ids else 0
+
+
+def find_tray_window():
+    wid = find_window("TV Parking")
+    if wid:
+        return wid
+    # The panel may be minimized; search every mapped window so activation
+    # can bring it back.
+    out = xdo("search", "--name", "^TV Parking$")
+    ids = [x for x in out.splitlines() if x.strip().isdigit()]
+    return int(ids[-1]) if ids else 0
+
+
+def window_geom(wid):
+    try:
+        out = run(["xwininfo", "-id", str(wid)], timeout=3, env=XENV).stdout
+    except Exception:
+        return None
+    g = {}
+    for line in out.splitlines():
+        for key in ("Absolute upper-left X", "Absolute upper-left Y", "Width", "Height"):
+            if key in line:
+                try:
+                    g[key] = int(line.split(":", 1)[1].strip())
+                except ValueError:
+                    pass
+    if len(g) != 4:
+        return None
+    return (g["Absolute upper-left X"], g["Absolute upper-left Y"],
+            g["Width"], g["Height"])
+
+
+def daemon_state():
+    try:
+        out = tvcast.dbus("GetState", timeout=5)
+    except Exception:
+        return {"status": "", "monitor": ""}
+    sm = re.search(r"'status': <'([^']*)'", out)
+    mm = re.search(r"'selected_monitor': <'([^']*)'", out)
+    return {"status": sm.group(1) if sm else "", "monitor": mm.group(1) if mm else ""}
+
+
+def call_tvcast(fn, *args):
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            rc = fn(*args)
+    except Exception as e:
+        raise HubError(str(e) or "Action failed.")
+    msg = buf.getvalue().strip()
+    if rc not in (0, None):
+        raise HubError(msg or "Action failed.")
+    return msg
+
+
+def quiet_tvcast(fn, *args):
+    try:
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            fn(*args)
+    except Exception:
+        pass
+
+
+def tv_transport(tv, timeout=1.8):
+    if not tv:
+        return ""
+    ctrl = f"http://{tv}:{tvcast.DMR_PORT}/upnp/control/AVTransport1"
+    body = ('<?xml version="1.0" encoding="utf-8"?><s:Envelope '
+            'xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" '
+            's:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body>'
+            '<u:GetTransportInfo xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">'
+            '<InstanceID>0</InstanceID></u:GetTransportInfo>'
+            '</s:Body></s:Envelope>')
+    req = urllib.request.Request(ctrl, data=body.encode(), headers={
+        "Content-Type": 'text/xml; charset="utf-8"',
+        "SOAPAction": '"urn:schemas-upnp-org:service:AVTransport:1#GetTransportInfo"',
+    }, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            text = r.read().decode(errors="ignore")
+        m = re.search(r"<CurrentTransportState>([^<]+)", text)
+        return m.group(1).strip() if m else ""
+    except Exception:
+        return "OFF"
+
+
+def status_snapshot():
+    info = daemon_state()
+    tv = tvcast.load_cached_tv()
+    tv_state = tv_transport(tv) if tv else ""
+    rect = canvas_window()
+    devs = {k: bool(scrcpy_pid(k)) for k in DEVICES}
+    busy_devs = set()
+    for kind in DEVICES:
+        s = find_serial(kind, allow_connect=False)
+        if s:
+            busy_devs.add(kind)
+    return {
+        "ok": True,
+        "cast": info.get("status") == "casting",
+        "mode": "extend" if info.get("monitor") == "extend-ws2" else "mirror",
+        "tv_ip": tv,
+        "tv_found": bool(tv),
+        "tv_state": tv_state,
+        "canvas": list(rect) if rect else None,
+        "devices": devs,
+        "available": {k: (k in busy_devs) for k in DEVICES},
+    }
+
+
+# ----------------------------------------------------------------- actions ---
+def ensure_extend_cast(tv):
+    """Make sure the laptop's 2nd screen stream is on the TV. Returns True if restarted."""
+    info = daemon_state()
+    transport = tv_transport(tv)
+    if (info.get("status") == "casting" and info.get("monitor") == "extend-ws2"
+            and transport in ("PLAYING", "TRANSITIONING")):
+        return False
+    call_tvcast(tvcast.start, tv, "extend")
+    return True
+
+
+def device_rects(cx, cy, cw, ch, kinds):
+    """Return (x, y, w, h) rects for the running device windows.
+
+    One device mirror is the full TV size by default. Two mirrors split the
+    canvas in two halves; the compositor tiles the parked windows on the TV.
+    """
+    kinds = set(kinds)
+    rects = {}
+    if kinds == {"tablet"}:
+        rects["tablet"] = (cx, cy, cw, ch)
+    elif kinds == {"phone"}:
+        rects["phone"] = (cx, cy, cw, ch)
+    elif "phone" in kinds and "tablet" in kinds:
+        half = cw // 2
+        rects["phone"] = (cx, cy, half, ch)
+        rects["tablet"] = (cx + half, cy, cw - half, ch)
+    return rects
+
+
+def start_device(kind):
+    cfg = DEVICES[kind]
+    label = cfg["label"]
+    serial = find_serial(kind)
+    if not serial:
+        raise HubError(
+            f"{label} is not connected. Turn on Wi-Fi and Wireless debugging on the {label.lower()}, then tap again."
+        )
+    tv = tvcast.find_tv()
+    if not tv:
+        raise HubError("TV not found. Turn the TV on and check that it is on the same Wi-Fi.")
+    restarted = ensure_extend_cast(tv)
+    if restarted:
+        # A restarted stream makes a fresh canvas. Old mirror windows no longer line up.
+        stop_device(kind)
+    elif scrcpy_pid(kind):
+        ensure_tray()
+        quiet_tvcast(tvcast.hide_area)
+        return f"{label} is already on the TV."
+    other = next((k for k in DEVICES if k != kind and scrcpy_pid(k)), "")
+    rect = wait_canvas()
+    cx, cy, cw, ch = rect
+    kinds = {kind} | ({other} if other else set())
+    layout = device_rects(cx, cy, cw, ch, kinds)
+    x, y, w, h = layout[kind]
+    if w < 120 or h < 120:
+        raise HubError("The TV screen size is too small.")
+    ensure_tray()
+
+    os.makedirs(PID_DIR, exist_ok=True)
+    args = [
+        SCRCPY, "-s", serial,
+        "--window-title=" + cfg["title"],
+        "--window-borderless",
+        f"--window-x={x}", f"--window-y={y}",
+        f"--window-width={w}", f"--window-height={h}",
+        "--no-window-aspect-ratio-lock",
+        "--max-fps=30", "--video-bit-rate=4M",
+        "--audio-source=output", "--audio-buffer=50",
+        "--stay-awake",
+    ]
+    lf = open(logfile(kind), "w")
+    proc = subprocess.Popen(
+        args, stdin=subprocess.DEVNULL, stdout=lf, stderr=subprocess.STDOUT,
+        start_new_session=True, env=XENV,
+    )
+    with open(pidfile(kind), "w") as f:
+        f.write(str(proc.pid))
+
+    wid = 0
+    end = time.time() + 8.0
+    while time.time() < end:
+        wid = find_window(cfg["title"])
+        if wid or proc.poll() is not None:
+            break
+        time.sleep(0.2)
+    if not wid:
+        alive = proc.poll() is None
+        if alive:
+            try:
+                os.kill(proc.pid, signal.SIGTERM)
+            except Exception:
+                pass
+        time.sleep(0.2)
+        try:
+            with open(logfile(kind)) as f:
+                tail = clean_text(f.read())[-240:]
+        except Exception:
+            tail = ""
+        try:
+            os.remove(pidfile(kind))
+        except OSError:
+            pass
+        detail = tail or ("still starting" if alive else "scrcpy stopped")
+        raise HubError(f"{label} mirror did not start: {detail}")
+
+    # Make sure every device window matches the non-overlapping layout.
+    targets = {kind: (wid, (x, y, w, h))}
+    if other:
+        owid = find_window(DEVICES[other]["title"])
+        if owid:
+            targets[other] = (owid, layout[other])
+    for _kind, (wk, (tx, ty, tw, th)) in targets.items():
+        for _ in range(10):
+            geom = window_geom(wk)
+            if geom:
+                ax, ay, aw, ah = geom
+                if (abs(ax - tx) <= 4 and abs(ay - ty) <= 4
+                        and abs(aw - tw) <= 4 and abs(ah - th) <= 4):
+                    break
+                xdo("windowmove", str(wk), str(tx), str(ty))
+                xdo("windowsize", str(wk), str(tw), str(th))
+            time.sleep(0.2)
+    # The compositor parks device mirror windows by title and hides them on
+    # the laptop. Bring the canvas back off the laptop and show the device full
+    # screen on the TV.
+    time.sleep(0.3)
+    quiet_tvcast(tvcast.hide_area)
+    time.sleep(0.3)
+    return f"{label} is on the TV full screen."
+
+
+def perform(action):
+    if action not in ACTIONS:
+        raise HubError("Unknown action.")
+    with ACTION_LOCK:
+        if action == "stop":
+            stop_all_devices()
+            stop_tray()
+            call_tvcast(tvcast.stop, tvcast.load_cached_tv())
+            for p in (UNPARK_FILE, PARK_FILE, MOUSE_FILE):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+            return "Stopped."
+        if action == "show":
+            call_tvcast(tvcast.show_area)
+            return "TV background is shown on the laptop. Parked TV windows stay on the TV."
+        if action == "hide":
+            call_tvcast(tvcast.hide_area)
+            return "TV background is hidden on the laptop. The TV keeps playing."
+        if action == "parking":
+            info = daemon_state()
+            if info.get("status") != "casting" or info.get("monitor") != "extend-ws2":
+                raise HubError("Start 2nd screen first.")
+            ensure_tray()
+            for _ in range(10):
+                tw = find_tray_window()
+                if tw:
+                    xdo("windowraise", str(tw))
+                    xdo("windowactivate", str(tw))
+                    return "TV Parking is open."
+                time.sleep(0.15)
+            raise HubError("TV Parking did not open. Try again.")
+        if action in DEVICES:
+            return start_device(action)
+        tv = tvcast.find_tv()
+        if not tv:
+            raise HubError("TV not found. Turn the TV on and check that it is on the same Wi-Fi.")
+        if action == "computer":
+            stop_all_devices()
+            stop_tray()
+            call_tvcast(tvcast.start, tv, "mirror")
+            return "Laptop screen is on the TV."
+        if action == "extend":
+            stop_all_devices()
+            call_tvcast(tvcast.start, tv, "extend")
+            time.sleep(0.4)
+            wait_canvas(6.0)
+            ensure_tray()
+            # Let the compositor grab the full-size TV background, then clear
+            # the laptop screen. The TV keeps the full 1920x1080 frame.
+            time.sleep(0.3)
+            quiet_tvcast(tvcast.hide_area)
+            return "TV is ready in full screen. Drag a window onto the TV area of TV Parking to show it on the TV."
+        raise HubError("Unknown action.")
+
+
+# -------------------------------------------------------------------- page ---
+INDEX_HTML = r"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0d1117">
+<title>TV Cast</title>
+<style>
+:root{color-scheme:dark;--bg:#0d1117;--card:#141b28;--line:#283349;--text:#f2f6fc;--dim:#93a0b8;--accent:#4f8cff;--good:#34d399;--warn:#fbbf24;--bad:#f87171}
+*{box-sizing:border-box}
+html,body{margin:0;min-height:100%}
+body{background:radial-gradient(1100px 650px at 50% -18%,#1a2a49 0%,#0d1117 58%);color:var(--text);font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;padding:max(18px,env(safe-area-inset-top)) 16px max(26px,env(safe-area-inset-bottom))}
+.wrap{max-width:560px;margin:0 auto}
+header{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:12px}
+h1{font-size:22px;margin:0;letter-spacing:-.02em}
+.pill{display:inline-flex;align-items:center;gap:7px;font-size:13px;font-weight:650;padding:7px 11px;border-radius:999px;background:#151c29;border:1px solid var(--line);color:var(--dim);white-space:nowrap}
+.dot{width:9px;height:9px;border-radius:50%;background:#64748b}
+.dot.on{background:var(--good);box-shadow:0 0 0 4px rgba(52,211,153,.15)}
+.dot.wait{background:var(--warn)}
+.msg{min-height:21px;font-size:14px;line-height:1.35;color:var(--dim);margin:8px 2px 12px}
+.msg.ok{color:var(--good)}.msg.err{color:var(--bad)}
+section{background:linear-gradient(180deg,#182030,#131923);border:1px solid var(--line);border-radius:18px;padding:15px;margin-bottom:13px}
+.label{font-size:11px;text-transform:uppercase;letter-spacing:.1em;color:var(--dim);font-weight:750;margin-bottom:10px}
+button{font:inherit;color:inherit;border:0;cursor:pointer;touch-action:manipulation;-webkit-tap-highlight-color:transparent}
+.btn{display:flex;align-items:center;justify-content:center;gap:8px;width:100%;min-height:54px;padding:12px 14px;border-radius:14px;background:#222c3e;border:1px solid #33405a;font-size:17px;font-weight:650;transition:transform .06s ease,background .15s ease}
+.btn:active{transform:scale(.985)}
+.btn:disabled{opacity:.55;cursor:default}
+.btn.primary{background:linear-gradient(180deg,#4f8cff,#3271e8);border-color:#6aa0ff;box-shadow:0 10px 24px rgba(50,113,232,.28);font-size:19px;min-height:62px}
+.btn.stop{background:#2a1b21;border-color:#5b3040;color:#ffb4be;min-height:50px;font-size:16px}
+.btn.small{min-height:46px;font-size:15px;border-radius:12px}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.badge{font-size:10px;font-weight:800;color:#0c1410;background:var(--good);padding:2px 7px;border-radius:999px;text-transform:uppercase;letter-spacing:.06em}
+.hint{font-size:12px;color:#6f7b92;text-align:center;margin-top:5px}
+.hidden{display:none!important}
+.board{display:flex;flex-direction:column;gap:10px}
+.tvboard{background:radial-gradient(120% 90% at 50% 0%,#18305c 0%,#101b31 55%,#0c1424 100%);border:1px solid #33507f;border-radius:18px;padding:12px;box-shadow:inset 0 1px 0 rgba(255,255,255,.05),0 12px 30px rgba(2,8,20,.35);transition:border-color .15s,background .15s,box-shadow .15s}
+.tvboard.over{border-color:#6aa0ff;background:radial-gradient(120% 90% at 50% 0%,#1d3d75 0%,#122446 60%,#0c1424 100%);box-shadow:0 0 0 3px rgba(79,140,255,.22)}
+.laptopboard{background:#111a2b;border:1px solid var(--line);border-radius:16px;padding:12px;transition:border-color .15s,background .15s,box-shadow .15s}
+.laptopboard.over{border-color:#34d399;background:#12241f;box-shadow:0 0 0 3px rgba(52,211,153,.16)}
+.zonehead{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:9px}
+.zlabel{font-size:11px;text-transform:uppercase;letter-spacing:.11em;font-weight:800;color:#cfe0ff;display:inline-flex;align-items:center;gap:8px}
+.laptopboard .zlabel{color:#c9d6ec}
+.tvbadge{width:8px;height:8px;border-radius:50%;background:#60a5fa;box-shadow:0 0 0 4px rgba(96,165,250,.16)}
+.laptopboard .tvbadge{background:#34d399;box-shadow:0 0 0 4px rgba(52,211,153,.14)}
+.zcount{font-size:11px;font-weight:750;color:var(--dim);background:#0d1524;border:1px solid var(--line);border-radius:999px;padding:3px 8px;white-space:nowrap}
+.tilebar{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:9px}
+.tlabel{font-size:10px;text-transform:uppercase;letter-spacing:.09em;font-weight:800;color:#8fa4c7;margin-right:1px}
+.tilebtn{display:inline-flex;align-items:center;gap:6px;width:auto;min-height:32px;padding:4px 10px;border-radius:9px;background:#0e182c;border:1px solid #2a3d5f;color:#c7d6ee;font-size:12px;font-weight:700}
+.tilebtn:disabled{opacity:.45;cursor:default}
+.tilebtn.active{background:linear-gradient(180deg,#2f66c9,#2753a8);border-color:#6aa0ff;color:#fff;box-shadow:0 0 0 2px rgba(79,140,255,.16)}
+.ticon{display:grid;grid-template-columns:1fr 1fr;grid-auto-rows:1fr;gap:2px;width:20px;height:13px;padding:1.5px;border-radius:3px;background:#091221;border:1px solid #3a527c;box-sizing:border-box;flex:0 0 auto}
+.ticon i{display:block;border-radius:1px;background:#9bbcff}
+.ticon.cauto i:nth-child(3){grid-column:1 / span 2}
+.ticon.cside{grid-template-columns:1fr 1fr 1fr;grid-template-rows:1fr}
+.ticon.cstack{grid-template-columns:1fr;grid-template-rows:1fr 1fr 1fr}
+.tilehint{font-size:11px;color:#8fa4c7;margin-left:auto;white-space:nowrap}
+.parklist{display:flex;flex-direction:column;gap:8px;min-height:64px;justify-content:center}
+.parkrow{display:flex;align-items:center;gap:9px;background:#16233a;border:1px solid #2a3d5f;border-radius:13px;padding:9px 10px;cursor:grab}
+.parkrow:active,.laprow:active{cursor:grabbing}
+.tile{width:32px;height:32px;border-radius:9px;display:flex;align-items:center;justify-content:center;font-size:14px;font-weight:800;color:#fff;flex:0 0 auto;letter-spacing:.02em}
+.tile.t0{background:linear-gradient(160deg,#4f8cff,#2f5fd0)}
+.tile.t1{background:linear-gradient(160deg,#8b5cf6,#6337cf)}
+.tile.t2{background:linear-gradient(160deg,#14b8a6,#0c857a)}
+.tile.t3{background:linear-gradient(160deg,#f59e0b,#c77707)}
+.tile.t4{background:linear-gradient(160deg,#ec4899,#b7286f)}
+.tile.t5{background:linear-gradient(160deg,#10b981,#0a7f59)}
+.grip{color:#6f86ab;font-size:13px;letter-spacing:-2px;user-select:none;flex:0 0 auto;padding-right:2px}
+.parkrow .ptitle,.laprow .ltitle{flex:1;min-width:0;font-size:14px;font-weight:650;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.parkrow .pdev{font-size:9px;color:#0c1410;background:var(--good);padding:2px 6px;border-radius:999px;text-transform:uppercase;letter-spacing:.06em;font-weight:800;vertical-align:1px}
+.parkrow .btn,.laprow .btn{width:auto;flex:0 0 auto;min-height:36px;padding:6px 12px;font-size:13px;border-radius:10px}
+.parkrow .movebtn{min-height:32px;padding:4px 7px;font-size:11px;line-height:1;border-radius:8px}
+.parkempty{font-size:13px;color:#9db0cf;text-align:center;padding:16px 8px;border:1.5px dashed #34507c;border-radius:12px;background:rgba(79,140,255,.05)}
+.laplist{display:flex;flex-direction:column;gap:8px;min-height:56px;justify-content:center}
+.laprow{display:flex;align-items:center;gap:9px;background:#172238;border:1px solid #29364f;border-radius:13px;padding:8px 10px;cursor:grab}
+.lapempty{font-size:13px;color:var(--dim);text-align:center;padding:12px 6px}
+.boardhint{font-size:12px;color:#7d8ca6;text-align:center;line-height:1.45;margin:0 4px}
+footer{font-size:12px;color:#6f7b92;text-align:center;margin-top:16px;line-height:1.5}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>TV Cast</h1>
+    <span class="pill"><span id="dot" class="dot"></span><span id="tvtext">Checking…</span></span>
+  </header>
+  <div id="msg" class="msg"></div>
+
+  <section id="heroCard" class="hidden">
+    <div class="label">This device</div>
+    <button id="heroBtn" class="btn primary" data-action=""></button>
+    <div class="hint">One tap. No IP address. Uses this Wi-Fi only.</div>
+  </section>
+
+  <section>
+    <div class="label">Laptop</div>
+    <div class="grid2">
+      <button class="btn" data-action="computer">Laptop screen</button>
+      <button class="btn" data-action="extend">2nd screen</button>
+    </div>
+    <div class="grid2" style="margin-top:10px">
+      <button class="btn small" data-action="show">Show 2nd screen area</button>
+      <button class="btn small" data-action="hide">Hide area</button>
+    </div>
+    <button class="btn small" data-action="parking" style="margin-top:10px">Open TV Parking</button>
+    <div class="hint">2nd screen starts with the TV background hidden on the laptop. Show area brings the TV background onto the laptop. Parked TV windows stay on the TV.</div>
+  </section>
+
+  <section>
+    <div class="label" style="display:flex;align-items:center;justify-content:space-between;gap:8px">Windows <button id="unparkAllBtn" class="btn small" style="width:auto;min-height:32px;padding:4px 10px;font-size:12px">Unpark all</button></div>
+    <div class="board">
+      <div id="tvBoard" class="tvboard">
+        <div class="zonehead"><span class="zlabel"><span class="tvbadge"></span>On the TV</span><span id="tvCount" class="zcount">0 windows</span></div>
+        <div id="tileBar" class="tilebar">
+          <span class="tlabel">Tiles</span>
+          <button type="button" class="tilebtn" data-layout="auto" title="Best fit for the number of windows"><span class="ticon cauto"><i></i><i></i><i></i></span>Auto</button>
+          <button type="button" class="tilebtn" data-layout="side" title="One row: half and half side by side for two windows"><span class="ticon cside"><i></i><i></i><i></i></span>Side by side</button>
+          <button type="button" class="tilebtn" data-layout="stack" title="One column: half and half top and bottom for two windows"><span class="ticon cstack"><i></i><i></i><i></i></span>Stacked</button>
+          <span id="tileHint" class="tilehint"></span>
+        </div>
+        <div id="parkedList" class="parklist"><div class="parkempty">Drop a laptop window here, or use Show on TV below.</div></div>
+      </div>
+      <div class="boardhint" id="boardHint">Drag cards between the TV and the laptop, or tap the buttons.</div>
+      <div id="laptopBoard" class="laptopboard">
+        <div class="zonehead"><span class="zlabel"><span class="tvbadge"></span>On this laptop</span><span id="lapCount" class="zcount">0 windows</span></div>
+        <div id="laptopList" class="laplist"><div class="lapempty">Checking laptop windows…</div></div>
+      </div>
+      <div class="hint">Drop any app window on the TV area of TV Parking to show it. Drag a TV card down to bring it back to the laptop.</div>
+    </div>
+  </section>
+
+  <section>
+    <div class="label">Tablet and phone</div>
+    <div class="grid2">
+      <button class="btn" data-action="tablet" id="btnTablet">Tablet</button>
+      <button class="btn" data-action="phone" id="btnPhone">Phone</button>
+    </div>
+    <div class="hint">The device mirror fills the TV screen and leaves the laptop screen free. Unpark it here or in TV Parking to take it off the TV. The device stays awake.</div>
+  </section>
+
+  <section>
+    <div class="label">Stop</div>
+    <button class="btn stop" data-action="stop">Stop TV and all mirrors</button>
+  </section>
+
+  <footer>tvcast.local:8990<br>Keep the TV Cast service running on the laptop.</footer>
+</div>
+
+<script>
+(function(){
+  var q = new URLSearchParams(location.search);
+  var myDevice = (q.get('device') || '').toLowerCase();
+  if (myDevice !== 'tablet' && myDevice !== 'phone') myDevice = '';
+  var auto = q.get('auto') === '1';
+  var labels = {computer:'laptop screen', extend:'2nd screen', tablet:'tablet', phone:'phone', stop:'TV', show:'2nd screen area', hide:'2nd screen area', parking:'TV Parking'};
+  var titleLabels = {tablet:'Tablet', phone:'Phone'};
+  var busy = false;
+  var lastBoardKey = null;
+  var boardActive = true;
+  var layoutMode = 'auto';
+  var parkedOrder = [];
+
+  function $(id){ return document.getElementById(id); }
+  function msg(text, cls){ var m = $('msg'); m.textContent = text || ''; m.className = 'msg ' + (cls || ''); }
+
+  function setBusy(b){
+    busy = b;
+    document.querySelectorAll('button[data-action]').forEach(function(btn){
+      btn.disabled = b;
+    });
+    document.querySelectorAll('.board button').forEach(function(btn){
+      btn.disabled = b || btn.dataset.locked === '1';
+    });
+  }
+
+  function render(s){
+    var tv = s.tv_state || '';
+    var pill = $('dot'), txt = $('tvtext');
+    pill.className = 'dot';
+    if (!s.tv_found) {
+      txt.textContent = 'No TV saved';
+    } else if (tv === 'PLAYING') {
+      txt.textContent = 'On TV';
+      pill.className = 'dot on';
+    } else if (s.cast && (tv === 'TRANSITIONING' || tv === 'PLAYING' || tv === '')) {
+      txt.textContent = 'Starting…';
+      pill.className = 'dot wait';
+    } else if (tv === 'OFF' || tv === '') {
+      txt.textContent = 'TV off';
+    } else {
+      txt.textContent = 'Stopped';
+    }
+
+    var dev = s.devices || {};
+    setBadge('btnTablet', dev.tablet, 'Tablet');
+    setBadge('btnPhone', dev.phone, 'Phone');
+    if (myDevice) {
+      var hero = $('heroBtn');
+      var on = !!dev[myDevice];
+      hero.dataset.action = myDevice;
+      hero.innerHTML = on
+        ? titleLabels[myDevice] + ' is on TV <span class="badge">On</span>'
+        : 'Show ' + titleLabels[myDevice] + ' on TV';
+      hero.disabled = busy;
+    }
+  }
+
+  function setBadge(id, on, label){
+    var b = $(id);
+    if (!b) return;
+    b.innerHTML = on ? label + ' <span class="badge">On TV</span>' : label;
+    b.disabled = busy;
+  }
+
+  function refresh(){
+    fetch('/api/status', {cache:'no-store'}).then(function(r){ return r.json(); }).then(function(s){
+      if (s && s.ok) render(s);
+    }).catch(function(){
+      $('dot').className = 'dot';
+      $('tvtext').textContent = 'Laptop offline';
+    });
+  }
+
+  function tileFor(title){
+    var t = String(title || 'Window');
+    var h = 0;
+    for (var i = 0; i < t.length; i++) h = (h * 31 + t.charCodeAt(i)) % 997;
+    var ch = t.trim().charAt(0).toUpperCase() || '?';
+    return {cls: 'tile t' + (h % 6), letter: /[A-Z0-9]/.test(ch) ? ch : '?'};
+  }
+
+  function makeTile(title){
+    var ti = tileFor(title);
+    var el = document.createElement('span');
+    el.className = ti.cls;
+    el.textContent = ti.letter;
+    return el;
+  }
+
+  function makeGrip(){
+    var g = document.createElement('span');
+    g.className = 'grip';
+    g.textContent = '⋮⋮';
+    return g;
+  }
+
+  function tileHint(mode, n){
+    if (n <= 1) return 'One window fills the TV';
+    if (mode === 'side') return n === 2 ? 'Half + half, side by side' : (n + ' windows, one row');
+    if (mode === 'stack') return n === 2 ? 'Half + half, top + bottom' : (n + ' windows, one column');
+    if (n === 2) return 'Half + half, side by side';
+    if (n === 3) return '2 on top, 1 below';
+    return 'Full-TV grid';
+  }
+
+  function renderTileBar(mode, count, active){
+    layoutMode = mode || 'auto';
+    if ($('tileHint')) $('tileHint').textContent = tileHint(layoutMode, count);
+    var lock = !active || count < 2;
+    document.querySelectorAll('#tileBar button[data-layout]').forEach(function(btn){
+      btn.classList.toggle('active', btn.dataset.layout === layoutMode);
+      btn.dataset.locked = lock ? '1' : '0';
+      btn.disabled = lock || busy;
+    });
+  }
+
+  function renderBoard(parked, laptop){
+    var pl = $('parkedList');
+    var ll = $('laptopList');
+    if (!pl || !ll) return;
+    $('tvCount').textContent = parked.length ? (parked.length + (parked.length === 1 ? ' window' : ' windows')) : '0 windows';
+    $('lapCount').textContent = laptop.length ? (laptop.length + (laptop.length === 1 ? ' window' : ' windows')) : '0 windows';
+    pl.innerHTML = '';
+    if (!parked.length) {
+      var e = document.createElement('div');
+      e.className = 'parkempty';
+      e.textContent = boardActive ? 'Drop a laptop window here, or use Show on TV below.' : 'Start 2nd screen to use the TV board.';
+      pl.appendChild(e);
+    }
+    parked.forEach(function(w, idx){
+      var title = w.title || ('Window ' + w.id);
+      var row = document.createElement('div');
+      row.className = 'parkrow';
+      row.draggable = true;
+      row.dataset.wid = String(w.id);
+      row.appendChild(makeGrip());
+      row.appendChild(makeTile(title));
+      var t = document.createElement('div');
+      t.className = 'ptitle';
+      t.appendChild(document.createTextNode(title));
+      if (w.device) {
+        var d = document.createElement('span');
+        d.className = 'pdev';
+        d.textContent = w.device;
+        t.appendChild(document.createTextNode(' '));
+        t.appendChild(d);
+      }
+      var prevB = document.createElement('button');
+      prevB.className = 'btn small movebtn';
+      prevB.textContent = '◀';
+      prevB.title = 'Move earlier in the tiles';
+      prevB.setAttribute('aria-label', 'Move earlier in the tiles');
+      var prevLocked = idx === 0;
+      prevB.dataset.locked = prevLocked ? '1' : '0';
+      prevB.disabled = prevLocked || busy;
+      prevB.addEventListener('click', function(ev){ ev.stopPropagation(); moveWindow(w.id, -1); });
+      var nextB = document.createElement('button');
+      nextB.className = 'btn small movebtn';
+      nextB.textContent = '▶';
+      nextB.title = 'Move later in the tiles';
+      nextB.setAttribute('aria-label', 'Move later in the tiles');
+      var nextLocked = idx === parked.length - 1;
+      nextB.dataset.locked = nextLocked ? '1' : '0';
+      nextB.disabled = nextLocked || busy;
+      nextB.addEventListener('click', function(ev){ ev.stopPropagation(); moveWindow(w.id, 1); });
+      var b = document.createElement('button');
+      b.className = 'btn small';
+      b.textContent = 'Unpark';
+      b.disabled = busy;
+      b.addEventListener('click', function(ev){ ev.stopPropagation(); unparkWindow(w.id); });
+      row.appendChild(t);
+      if (parked.length > 1) {
+        row.appendChild(prevB);
+        row.appendChild(nextB);
+      }
+      row.appendChild(b);
+      row.addEventListener('dragstart', function(ev){
+        ev.dataTransfer.setData('text/plain', 'unpark:' + String(w.id));
+        ev.dataTransfer.effectAllowed = 'move';
+      });
+      pl.appendChild(row);
+    });
+    ll.innerHTML = '';
+    if (!laptop.length) {
+      var le = document.createElement('div');
+      le.className = 'lapempty';
+      le.textContent = parked.length ? 'All other windows are on the TV. Drop a TV card here to bring one back.' : 'No other windows on this desktop.';
+      ll.appendChild(le);
+    }
+    laptop.forEach(function(w){
+      var title = w.title || ('Window ' + w.id);
+      var row = document.createElement('div');
+      row.className = 'laprow';
+      row.draggable = true;
+      row.dataset.wid = String(w.id);
+      row.appendChild(makeGrip());
+      row.appendChild(makeTile(title));
+      var t = document.createElement('div');
+      t.className = 'ltitle';
+      t.textContent = title;
+      var b = document.createElement('button');
+      b.className = 'btn small';
+      b.textContent = 'Show on TV';
+      b.disabled = busy;
+      b.addEventListener('click', function(ev){ ev.stopPropagation(); parkWindow(w.id); });
+      row.appendChild(t);
+      row.appendChild(b);
+      row.addEventListener('dragstart', function(ev){
+        ev.dataTransfer.setData('text/plain', 'park:' + String(w.id));
+        ev.dataTransfer.effectAllowed = 'move';
+      });
+      ll.appendChild(row);
+    });
+  }
+
+  function refreshParking(){
+    fetch('/api/parking', {cache:'no-store'}).then(function(r){ return r.json(); }).then(function(j){
+      if (!j || !j.ok) return;
+      var parked = j.windows || [];
+      var laptop = j.laptop || [];
+      var active = j.active !== false;
+      var layout = j.layout || {mode: 'auto'};
+      var mode = layout.mode || 'auto';
+      parkedOrder = parked.map(function(w){ return w.id; });
+      renderTileBar(mode, parked.length, active);
+      var key = JSON.stringify([
+        active, mode,
+        parked.map(function(w){ return [w.id, w.title, w.device]; }),
+        laptop.map(function(w){ return [w.id, w.title]; })
+      ]);
+      if (key === lastBoardKey) return;
+      lastBoardKey = key;
+      boardActive = active;
+      renderBoard(parked, laptop);
+    }).catch(function(){});
+  }
+
+  function parkWindow(wid){
+    if (busy) return;
+    setBusy(true);
+    msg('Putting the window on the TV…');
+    fetch('/api/park?wid=' + encodeURIComponent(String(wid)), {cache:'no-store'})
+      .then(function(r){ return r.json(); })
+      .then(function(j){
+        if (j && j.ok) msg(j.message || 'Window is on the TV.', 'ok');
+        else msg((j && j.error) || 'Could not put it on the TV.', 'err');
+      })
+      .catch(function(){ msg('Cannot reach the laptop. Check Wi-Fi.', 'err'); })
+      .then(function(){ setBusy(false); refresh(); refreshParking(); });
+  }
+
+  function unparkWindow(wid){
+    if (busy) return;
+    setBusy(true);
+    msg('Unparking…');
+    fetch('/api/unpark?wid=' + encodeURIComponent(String(wid)), {cache:'no-store'})
+      .then(function(r){ return r.json(); })
+      .then(function(j){
+        if (j && j.ok) msg(j.message || 'Unparked.', 'ok');
+        else msg((j && j.error) || 'Could not unpark.', 'err');
+      })
+      .catch(function(){ msg('Cannot reach the laptop. Check Wi-Fi.', 'err'); })
+      .then(function(){ setBusy(false); refresh(); refreshParking(); });
+  }
+
+  function setLayout(mode){
+    if (busy || !mode || mode === layoutMode) return;
+    setBusy(true);
+    msg('Changing the tile layout…');
+    fetch('/api/layout?mode=' + encodeURIComponent(mode), {cache:'no-store'})
+      .then(function(r){ return r.json(); })
+      .then(function(j){
+        if (j && j.ok) msg(j.message || 'Tile layout saved.', 'ok');
+        else msg((j && j.error) || 'Could not change the tile layout.', 'err');
+      })
+      .catch(function(){ msg('Cannot reach the laptop. Check Wi-Fi.', 'err'); })
+      .then(function(){ setBusy(false); refreshParking(); });
+  }
+
+  function moveWindow(wid, delta){
+    if (busy) return;
+    var ids = parkedOrder.slice();
+    var i = ids.indexOf(wid);
+    var j = i + delta;
+    if (i < 0 || j < 0 || j >= ids.length) return;
+    ids[i] = ids[j];
+    ids[j] = wid;
+    setBusy(true);
+    msg('Reordering the tiles…');
+    fetch('/api/layout?order=' + encodeURIComponent(ids.join(',')), {cache:'no-store'})
+      .then(function(r){ return r.json(); })
+      .then(function(j){
+        if (j && j.ok) msg(j.message || 'Tile order updated.', 'ok');
+        else msg((j && j.error) || 'Could not reorder the tiles.', 'err');
+      })
+      .catch(function(){ msg('Cannot reach the laptop. Check Wi-Fi.', 'err'); })
+      .then(function(){ setBusy(false); refreshParking(); });
+  }
+
+  function unparkAll(){
+    if (busy) return;
+    setBusy(true);
+    msg('Unparking all TV windows…');
+    fetch('/api/unpark?all=1', {cache:'no-store'})
+      .then(function(r){ return r.json(); })
+      .then(function(j){
+        if (j && j.ok) msg(j.message || 'Unparked.', 'ok');
+        else msg((j && j.error) || 'Could not unpark.', 'err');
+      })
+      .catch(function(){ msg('Cannot reach the laptop. Check Wi-Fi.', 'err'); })
+      .then(function(){ setBusy(false); refresh(); refreshParking(); });
+  }
+
+  function doAction(action){
+    if (busy || !action) return;
+    setBusy(true);
+    if (action === 'stop') msg('Stopping…');
+    else if (action === 'tablet' || action === 'phone') msg('Starting ' + labels[action] + ' on the TV…');
+    else if (action === 'show' || action === 'hide') msg('Working…');
+    else if (action === 'parking') msg('Opening TV Parking…');
+    else msg('Starting ' + labels[action] + '…');
+    fetch('/api/do?to=' + encodeURIComponent(action), {cache:'no-store'})
+      .then(function(r){ return r.json(); })
+      .then(function(j){
+        if (j && j.ok) msg(j.message || 'Done.', 'ok');
+        else msg((j && j.error) || 'Could not do that.', 'err');
+      })
+      .catch(function(){ msg('Cannot reach the laptop. Check Wi-Fi.', 'err'); })
+      .then(function(){ setBusy(false); refresh(); refreshParking(); });
+  }
+
+  document.querySelectorAll('button[data-action]').forEach(function(btn){
+    btn.addEventListener('click', function(){ doAction(btn.dataset.action); });
+  });
+
+  if (myDevice) {
+    $('heroCard').classList.remove('hidden');
+    $('heroBtn').dataset.action = myDevice;
+    $('heroBtn').textContent = 'Show ' + titleLabels[myDevice] + ' on TV';
+  }
+
+  var uab = $('unparkAllBtn');
+  if (uab) uab.addEventListener('click', function(){ unparkAll(); });
+
+  document.querySelectorAll('#tileBar button[data-layout]').forEach(function(btn){
+    btn.addEventListener('click', function(){ setLayout(btn.dataset.layout); });
+  });
+
+  function payloadOf(ev, prefix){
+    try {
+      var raw = ev.dataTransfer.getData('text/plain') || '';
+      if (raw.indexOf(prefix) === 0) return raw.slice(prefix.length);
+    } catch (e) {}
+    return '';
+  }
+
+  var tvBoard = $('tvBoard');
+  if (tvBoard) {
+    tvBoard.addEventListener('dragover', function(ev){
+      ev.preventDefault();
+      ev.dataTransfer.dropEffect = 'move';
+      tvBoard.classList.add('over');
+    });
+    tvBoard.addEventListener('dragleave', function(ev){
+      if (!ev.relatedTarget || !tvBoard.contains(ev.relatedTarget)) tvBoard.classList.remove('over');
+    });
+    tvBoard.addEventListener('drop', function(ev){
+      ev.preventDefault();
+      tvBoard.classList.remove('over');
+      var wid = payloadOf(ev, 'park:');
+      if (wid && /^[0-9]+$/.test(wid)) parkWindow(wid);
+    });
+  }
+
+  var laptopBoard = $('laptopBoard');
+  if (laptopBoard) {
+    laptopBoard.addEventListener('dragover', function(ev){
+      ev.preventDefault();
+      ev.dataTransfer.dropEffect = 'move';
+      laptopBoard.classList.add('over');
+    });
+    laptopBoard.addEventListener('dragleave', function(ev){
+      if (!ev.relatedTarget || !laptopBoard.contains(ev.relatedTarget)) laptopBoard.classList.remove('over');
+    });
+    laptopBoard.addEventListener('drop', function(ev){
+      ev.preventDefault();
+      laptopBoard.classList.remove('over');
+      var wid = payloadOf(ev, 'unpark:');
+      if (wid && /^[0-9]+$/.test(wid)) unparkWindow(wid);
+    });
+  }
+
+  if (window.matchMedia && window.matchMedia('(pointer: coarse)').matches) {
+    var bh = $('boardHint');
+    if (bh) bh.textContent = 'Tap Show on TV to put a window on the TV. Tap Unpark to bring it back.';
+  }
+
+  refresh();
+  refreshParking();
+  setInterval(refresh, 2500);
+  setInterval(refreshParking, 1500);
+
+  if (auto && myDevice) {
+    setTimeout(function(){ doAction(myDevice); }, 200);
+  }
+})();
+</script>
+</body>
+</html>
+"""
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "TVCastHub/1.0"
+
+    def log_message(self, fmt, *args):
+        sys.stderr.write("%s %s\n" % (self.address_string(), fmt % args))
+
+    def _send(self, code, body, ctype="application/json"):
+        data = body.encode("utf-8") if isinstance(body, str) else body
+        self.send_response(code)
+        self.send_header("Content-Type", ctype + "; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        try:
+            self.wfile.write(data)
+        except Exception:
+            pass
+
+    def do_GET(self):
+        u = urllib.parse.urlparse(self.path)
+        if u.path in ("/", "/index.html"):
+            self._send(200, INDEX_HTML, "text/html")
+            return
+        if u.path == "/ping":
+            self._send(200, "tvcast ok", "text/plain")
+            return
+        if u.path == "/api/status":
+            try:
+                self._send(200, json.dumps(status_snapshot()))
+            except Exception as e:
+                self._send(200, json.dumps({"ok": False, "error": str(e)}))
+            return
+        if u.path == "/api/parking":
+            try:
+                info = daemon_state()
+                active = extend_active(info)
+                parked_now = parked_windows(info)
+                layout = prune_layout(parked_now)
+                windows = layout_windows(parked_now, layout)
+                laptop = laptop_windows({w["id"] for w in windows}) if active else []
+                self._send(200, json.dumps({
+                    "ok": True,
+                    "active": active,
+                    "windows": windows,
+                    "laptop": laptop,
+                    "layout": layout,
+                    "mouse_on_tv": mouse_on_tv() if active else False,
+                }))
+            except Exception as e:
+                self._send(200, json.dumps({"ok": False, "error": str(e)}))
+            return
+        if u.path == "/api/park":
+            qs = urllib.parse.parse_qs(u.query)
+            try:
+                with ACTION_LOCK:
+                    raw = (qs.get("wid") or [""])[0].strip()
+                    try:
+                        wid = int(raw)
+                    except Exception:
+                        raise HubError("No laptop window selected.")
+                    message = park_windows([wid])
+                self._send(200, json.dumps({"ok": True, "message": message}))
+            except HubError as e:
+                self._send(200, json.dumps({"ok": False, "error": str(e)}))
+            except Exception as e:
+                traceback.print_exc()
+                self._send(200, json.dumps({"ok": False, "error": "Unexpected error: " + str(e)}))
+            return
+        if u.path == "/api/unpark":
+            qs = urllib.parse.parse_qs(u.query)
+            try:
+                with ACTION_LOCK:
+                    if qs.get("all", [""])[0] in ("1", "true", "yes"):
+                        message = unpark_windows(None)
+                    else:
+                        raw = (qs.get("wid") or [""])[0].strip()
+                        try:
+                            wid = int(raw)
+                        except Exception:
+                            raise HubError("No TV window selected.")
+                        message = unpark_windows([wid])
+                self._send(200, json.dumps({"ok": True, "message": message}))
+            except HubError as e:
+                self._send(200, json.dumps({"ok": False, "error": str(e)}))
+            except Exception as e:
+                traceback.print_exc()
+                self._send(200, json.dumps({"ok": False, "error": "Unexpected error: " + str(e)}))
+            return
+        if u.path == "/api/layout":
+            qs = urllib.parse.parse_qs(u.query, keep_blank_values=True)
+            try:
+                mode = (qs.get("mode") or [None])[0]
+                order = (qs.get("order") or [None])[0]
+                if mode is None and order is None:
+                    self._send(200, json.dumps({"ok": True, "layout": read_layout()}))
+                    return
+                with ACTION_LOCK:
+                    layout, message = set_layout(mode=mode, order=order)
+                self._send(200, json.dumps({"ok": True, "layout": layout, "message": message}))
+            except HubError as e:
+                self._send(200, json.dumps({"ok": False, "error": str(e)}))
+            except Exception as e:
+                traceback.print_exc()
+                self._send(200, json.dumps({"ok": False, "error": "Unexpected error: " + str(e)}))
+            return
+        if u.path == "/api/mouse":
+            qs = urllib.parse.parse_qs(u.query)
+            action = ((qs.get("action") or [""])[0]).strip().lower()
+            try:
+                if not action:
+                    self._send(200, json.dumps({"ok": True, "mouse_on_tv": mouse_on_tv()}))
+                    return
+                if action not in ("tv", "laptop"):
+                    raise HubError("Unknown mouse action.")
+                with ACTION_LOCK:
+                    message = set_mouse_mode(action == "tv")
+                self._send(200, json.dumps({
+                    "ok": True,
+                    "message": message,
+                    "mouse_on_tv": mouse_on_tv(),
+                }))
+            except HubError as e:
+                self._send(200, json.dumps({"ok": False, "error": str(e)}))
+            except Exception as e:
+                traceback.print_exc()
+                self._send(200, json.dumps({"ok": False, "error": "Unexpected error: " + str(e)}))
+            return
+        if u.path == "/api/do":
+            qs = urllib.parse.parse_qs(u.query)
+            action = ((qs.get("to") or qs.get("action") or [""])[0]).strip().lower()
+            try:
+                message = perform(action)
+                self._send(200, json.dumps({"ok": True, "message": message}))
+            except HubError as e:
+                self._send(200, json.dumps({"ok": False, "error": str(e)}))
+            except Exception as e:
+                traceback.print_exc()
+                self._send(200, json.dumps({"ok": False, "error": "Unexpected error: " + str(e)}))
+            return
+        self._send(404, json.dumps({"ok": False, "error": "Not found"}))
+
+    def do_POST(self):
+        self.do_GET()
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def main():
+    os.makedirs(PID_DIR, exist_ok=True)
+    srv = Server(("0.0.0.0", PORT), Handler)
+    sys.stderr.write("tv-cast-hub listening on port %d\n" % PORT)
+    sys.stderr.flush()
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+
+
+if __name__ == "__main__":
+    main()

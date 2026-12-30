@@ -1,0 +1,265 @@
+#!/usr/bin/env python3
+"""Cast this laptop's screen + sound to the Samsung TV (DLNA renderer on port 9197).
+
+Usage: tv-cast start [mirror|extend]|stop|status|show|hide
+       tv-cast start          mirror the laptop screen on the TV (default)
+       tv-cast start extend   send the 2nd Screen (Extend) area to the TV
+       tv-cast show           bring the 2nd Screen area up to drag windows into it
+       tv-cast hide           take the 2nd Screen area off the laptop (cast keeps running)
+       TV_IP=192.168.1.50 tv-cast start    (optional: skip TV auto-detect)
+
+Uses Hezarfen Cast (already running as a user service) to encode the screen and
+serve the live stream, then asks the TV's built-in DLNA player to play it.
+The TV needs no approval prompt and no app.
+"""
+import asyncio
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import time
+import urllib.request
+
+HEZ = "org.hezarfen.Cast1"
+PATH = "/org/hezarfen/Cast1"
+PORT = 8989
+DMR_PORT = 9197
+MONITORS = {"mirror": "eDP", "extend": "extend-ws2"}
+CACHE_DIR = os.path.join(os.path.expanduser("~"), ".config", "hezarfen-cast")
+CACHE_FILE = os.path.join(CACHE_DIR, "tv.json")
+
+
+def dbus(method, *args, timeout=15):
+    cmd = ["gdbus", "call", "--session", "--dest", HEZ, "--object-path", PATH,
+           "--method", f"{HEZ}.{method}", *args]
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    return r.stdout
+
+
+def lan_ip():
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("8.8.8.8", 80))
+        return s.getsockname()[0]
+    finally:
+        s.close()
+
+
+def tv_answering(ip, timeout=1.5):
+    """True when ip is our Samsung TV's DLNA renderer."""
+    if not ip:
+        return False
+    try:
+        with urllib.request.urlopen(f"http://{ip}:{DMR_PORT}/dmr", timeout=timeout) as r:
+            return b"Samsung" in r.read(4096)
+    except Exception:
+        return False
+
+
+def load_cached_tv():
+    try:
+        with open(CACHE_FILE) as f:
+            data = json.load(f)
+        ip = str(data.get("ip", "")).strip()
+        return ip if re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", ip) else ""
+    except Exception:
+        return ""
+
+
+def save_tv(ip):
+    """Remember the TV so later casts need no lookup or IP typing."""
+    if not ip:
+        return
+    try:
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        tmp = CACHE_FILE + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump({"ip": ip, "name": "Samsung TV", "saved": int(time.time())}, f)
+        os.replace(tmp, CACHE_FILE)
+    except Exception:
+        pass
+
+
+def find_tv():
+    ip = os.environ.get("TV_IP", "").strip()
+    if ip:
+        return ip
+    # 1. The TV we already know about (answer in milliseconds).
+    cached = load_cached_tv()
+    if cached and tv_answering(cached):
+        return cached
+    # 2. Nothing saved or the TV got a new address: scan this network once.
+    me = lan_ip()
+    subnet = me.rsplit(".", 1)[0] + "."
+    found = []
+
+    async def probe(n, sem):
+        async with sem:
+            ip = subnet + str(n)
+            try:
+                r, w = await asyncio.wait_for(asyncio.open_connection(ip, DMR_PORT), 0.4)
+                w.close()
+                data = await asyncio.wait_for(
+                    asyncio.to_thread(lambda: urllib.request.urlopen(f"http://{ip}:{DMR_PORT}/dmr", timeout=2).read()),
+                    3)
+                if b"Samsung" in data:
+                    found.append(ip)
+            except Exception:
+                pass
+
+    async def main():
+        sem = asyncio.Semaphore(120)
+        await asyncio.gather(*[probe(n, sem) for n in range(1, 255)])
+
+    asyncio.run(main())
+    if found:
+        save_tv(found[0])
+        return found[0]
+    return ""
+
+
+def soap(tv, action, inner):
+    ctrl = f"http://{tv}:{DMR_PORT}/upnp/control/AVTransport1"
+    body = ('<?xml version="1.0" encoding="utf-8"?><s:Envelope '
+            'xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" '
+            's:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body>'
+            f'<u:{action} xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">{inner}</u:{action}>'
+            '</s:Body></s:Envelope>')
+    req = urllib.request.Request(ctrl, data=body.encode(), headers={
+        "Content-Type": 'text/xml; charset="utf-8"',
+        "SOAPAction": f'"urn:schemas-upnp-org:service:AVTransport:1#{action}"',
+    }, method="POST")
+    with urllib.request.urlopen(req, timeout=8) as r:
+        return r.read().decode(errors="ignore")
+
+
+def start(tv, mode="mirror"):
+    if mode not in MONITORS:
+        print("Unknown mode. Use 'mirror' or 'extend'.")
+        return 2
+    local = lan_ip()
+    dbus("StopCast")
+    dbus("SetConfig", MONITORS[mode], "true", "1080p60")
+    out = dbus("StartCast", "web-receiver")
+    if not out.startswith("((true"):
+        print("Hezarfen could not start the stream:", out.strip())
+        return 1
+    m = re.search(r"k=([\w\-]+)", dbus("GetState"))
+    if not m:
+        print("No stream token received from Hezarfen.")
+        return 1
+    url = f"http://{local}:{PORT}/stream.ts?k={m.group(1)}"
+    title = "2nd screen (Extend)" if mode == "extend" else "Laptop screen"
+    didl = ('&lt;DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" '
+            'xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/"&gt;'
+            '&lt;item id="0" parentID="-1" restricted="1"&gt;'
+            f'&lt;dc:title&gt;{title}&lt;/dc:title&gt;'
+            '&lt;upnp:class&gt;object.item.videoItem&lt;/upnp:class&gt;'
+            f'&lt;res protocolInfo="http-get:*:video/mp2t:DLNA.ORG_PN=AVC_TS_MP_HD_AAC_MULT5;DLNA.ORG_OP=00;DLNA.ORG_CI=1;DLNA.ORG_FLAGS=8d700000000000000000000000000000"&gt;{url}&lt;/res&gt;'
+            '&lt;/item&gt;&lt;/DIDL-Lite&gt;')
+    try:
+        soap(tv, "Stop", "<InstanceID>0</InstanceID>")
+    except Exception:
+        pass
+    soap(tv, "SetAVTransportURI",
+         f"<InstanceID>0</InstanceID><CurrentURI>{url}</CurrentURI><CurrentURIMetaData>{didl}</CurrentURIMetaData>")
+    soap(tv, "Play", "<InstanceID>0</InstanceID><Speed>1</Speed>")
+    save_tv(tv)
+    if mode == "extend":
+        print(f"Casting the 2nd screen (Extend) to TV at {tv}. Drag windows to it.")
+    else:
+        print(f"Casting the laptop screen to TV at {tv}. Press Ctrl+C or run 'tv-cast stop' to end.")
+    return 0
+
+
+def stop(tv):
+    if tv:
+        try:
+            soap(tv, "Stop", "<InstanceID>0</InstanceID>")
+        except Exception as e:
+            print("TV stop:", e)
+    dbus("StopCast")
+    print("Cast stopped.")
+    return 0
+
+
+def status(tv):
+    st = dbus("GetState")
+    print("Hezarfen:", re.search(r"'status': <'([^']*)'", st).group(1))
+    mm = re.search(r"'selected_monitor': <'([^']*)'", st)
+    if mm:
+        print("Mode:", "extend" if mm.group(1) == "extend-ws2" else mm.group(1))
+    if tv:
+        r = soap(tv, "GetTransportInfo", "<InstanceID>0</InstanceID>")
+        m = re.search(r"<CurrentTransportState>([^<]+)", r)
+        print("TV:", m.group(1) if m else "unknown")
+    return 0
+
+
+def canvas_wid():
+    env = os.environ.copy()
+    env.setdefault("DISPLAY", ":0")
+    try:
+        out = subprocess.check_output(
+            ["xdotool", "search", "--name", "HezarfenExtendedScreen"],
+            text=True, timeout=2, env=env, stderr=subprocess.DEVNULL,
+        ).strip()
+    except Exception:
+        out = ""
+    return out.splitlines()[-1].strip() if out else ""
+
+
+def show_area():
+    wid = canvas_wid()
+    if not wid:
+        print("Start Extend first: tv-cast start extend")
+        return 1
+    env = os.environ.copy()
+    env.setdefault("DISPLAY", ":0")
+    subprocess.run(["wmctrl", "-i", "-a", wid], env=env, timeout=3)
+    print("2nd Screen area is back on the laptop. Drag a window into it.")
+    return 0
+
+
+def hide_area():
+    wid = canvas_wid()
+    if not wid:
+        print("No 2nd Screen area found. Start Extend first: tv-cast start extend")
+        return 1
+    env = os.environ.copy()
+    env.setdefault("DISPLAY", ":0")
+    subprocess.run(["xdotool", "windowminimize", wid], env=env, timeout=3)
+    print("2nd Screen area is off the laptop. The stream keeps running.")
+    return 0
+
+
+def main():
+    if len(sys.argv) < 2 or sys.argv[1] not in ("start", "stop", "status", "show", "hide"):
+        print(__doc__)
+        return 2
+    action = sys.argv[1]
+    mode = "mirror"
+    if action == "start" and len(sys.argv) > 2:
+        mode = sys.argv[2]
+        if mode not in MONITORS:
+            print("Unknown mode. Use 'mirror' or 'extend'.")
+            return 2
+    if action == "show":
+        return show_area()
+    if action == "hide":
+        return hide_area()
+    tv = find_tv()
+    if not tv:
+        print("Samsung TV not found on this network. Turn the TV on, or set TV_IP=<tv-ip>.")
+        return 1
+    if action == "start":
+        return start(tv, mode)
+    if action == "stop":
+        return stop(tv)
+    return status(tv)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

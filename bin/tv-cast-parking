@@ -1,0 +1,962 @@
+#!/usr/bin/env python3
+"""TV Parking board.
+
+A small always-on-top board with two places:
+  - ON THE TV: windows that are on the TV right now. Drop a laptop card or a
+    real app window here to put it on the TV. Drag a card from here down to the
+    laptop area, or press Unpark, to take it off the TV.
+  - ON THIS LAPTOP: normal windows on the current desktop. Drag one up to the
+    TV area, or press Show on TV, to put it on the TV.
+
+Only windows you put here leave the laptop screen. One TV window fills the
+1920x1080 TV frame; several tile in a grid. The panel stays above other
+windows and writes its rectangle and TV drop-area rectangle to tray.json for
+the compositor.
+"""
+import json
+import os
+import signal
+import threading
+import urllib.parse
+import urllib.request
+
+import gi
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+gi.require_version("GdkX11", "3.0")
+from gi.repository import Gtk, Gdk, GLib, Pango, GdkX11  # noqa: E402
+from Xlib import display as XDisplay  # noqa: E402
+
+HUB = "http://127.0.0.1:8990"
+CACHE_DIR = os.path.expanduser("~/.cache/tv-cast-hub")
+TRAY_FILE = os.path.join(CACHE_DIR, "tray.json")
+DEFAULT_NOTE = "Drag windows between the sides. Choose tiles above for two or more."
+WINDOW_TITLE = "TV Parking"
+
+CSS = b"""
+window { background-color: #0b1322; }
+* { font-family: system-ui, "Segoe UI", Roboto, sans-serif; }
+.title { color: #f4f7fd; font-size: 19px; font-weight: 800; }
+.subtitle { color: #93a6c4; font-size: 12px; }
+.logo { min-width: 42px; min-height: 42px; border-radius: 12px; background-image: linear-gradient(150deg, #4f8cff, #7657ff); color: #ffffff; font-size: 15px; font-weight: 800; }
+.status-chip { background-color: rgba(52, 211, 153, 0.12); border: 1px solid rgba(52, 211, 153, 0.36); border-radius: 14px; color: #86efac; font-size: 11px; font-weight: 700; padding: 4px 10px; }
+.zone-dot-blue { color: #60a5fa; font-size: 11px; }
+.zone-dot-green { color: #34d399; font-size: 11px; }
+.zone-title { color: #cfe0ff; font-size: 11px; font-weight: 800; }
+.lap-title { color: #c9d6ec; font-size: 11px; font-weight: 800; }
+.zone-count { color: #9db0cf; background-color: #0c1525; border: 1px solid #26364f; border-radius: 11px; font-size: 11px; font-weight: 700; padding: 2px 8px; }
+.tilelabel { color: #8fa4c7; font-size: 10px; font-weight: 800; }
+.tilehint { color: #8fa4c7; font-size: 10px; }
+button.tilebtn { background-image: none; background-color: #0e182c; border: 1px solid #2a3d5f; border-radius: 8px; color: #c7d6ee; font-size: 11px; font-weight: 700; padding: 3px 8px; min-height: 0; min-width: 0; box-shadow: none; text-shadow: none; }
+button.tilebtn:hover { background-color: #182741; }
+button.tilebtn.active { background-image: linear-gradient(180deg, #2f66c9, #2753a8); border-color: #6aa0ff; color: #ffffff; }
+button.tilebtn:disabled { opacity: 0.45; }
+button.mousebtn { background-image: none; background-color: #1d4ed8; border: 1px solid #6aa0ff; border-radius: 8px; color: #ffffff; font-size: 11px; font-weight: 800; padding: 4px 10px; min-height: 0; min-width: 0; box-shadow: none; text-shadow: none; }
+button.mousebtn:hover { background-color: #2563eb; }
+button.mousebtn.active { background-image: linear-gradient(180deg, #0f766e, #115e59); border-color: #5eead4; color: #ecfeff; }
+button.mousebtn:disabled { opacity: 0.45; }
+button.movebtn { padding: 3px 7px; font-size: 10px; min-height: 0; min-width: 0; }
+.tvzone { background-image: linear-gradient(180deg, #16284a 0%, #0e1a30 100%); border: 1px solid #31507f; border-radius: 16px; padding: 12px; }
+.tvzone.over { border-color: #6aa0ff; background-image: linear-gradient(180deg, #1d3e74 0%, #122746 100%); }
+.laptopzone { background-color: #0f1728; border: 1px solid #263248; border-radius: 16px; padding: 12px; }
+.laptopzone.over { border-color: #34d399; background-color: #11251f; }
+.emptycard { background-color: rgba(79, 140, 255, 0.06); border: 1px dashed #3b5b8c; border-radius: 12px; padding: 10px 18px; }
+.emptybadge { min-width: 46px; min-height: 30px; border-radius: 9px; background-image: linear-gradient(150deg, #3f7df0, #6b52e8); color: #ffffff; font-size: 12px; font-weight: 800; }
+.empty-title { color: #eef4ff; font-size: 14px; font-weight: 700; }
+.empty-sub { color: #91a6c7; font-size: 11px; }
+.row { background-color: #172238; border: 1px solid #28364e; border-radius: 12px; padding: 6px 8px; }
+.tvrow { background-color: #172741; border-color: #2e4669; }
+.laprow { background-color: #172238; }
+.rowtitle { color: #f2f6fc; font-size: 13px; font-weight: 600; }
+.grip { color: #6f86ab; font-size: 14px; }
+.devb { background-color: #34d399; color: #07120d; border-radius: 8px; font-size: 9px; font-weight: 800; padding: 1px 5px; }
+.tile { min-width: 30px; min-height: 30px; border-radius: 8px; color: #ffffff; font-size: 13px; font-weight: 800; }
+.tile0 { background-image: linear-gradient(160deg, #4f8cff, #2f5fd0); }
+.tile1 { background-image: linear-gradient(160deg, #8b5cf6, #6337cf); }
+.tile2 { background-image: linear-gradient(160deg, #14b8a6, #0c857a); }
+.tile3 { background-image: linear-gradient(160deg, #f59e0b, #c77707); }
+.tile4 { background-image: linear-gradient(160deg, #ec4899, #b7286f); }
+.tile5 { background-image: linear-gradient(160deg, #10b981, #0a7f59); }
+button.rowbtn { background-image: none; background-color: #22304a; border: 1px solid #35496c; border-radius: 9px; color: #eef4ff; font-size: 12px; font-weight: 600; padding: 5px 10px; min-height: 0; min-width: 0; box-shadow: none; text-shadow: none; }
+button.rowbtn:hover { background-color: #2c3e5e; }
+button.rowbtn:disabled { opacity: 0.5; }
+button.showbtn { background-color: #1b3a5e; border-color: #2f5f96; color: #dbeafe; }
+button.showbtn:hover { background-color: #244b77; }
+button.dangerbtn { background-color: #2a1b21; border-color: #5b3040; color: #ffb4be; }
+button.dangerbtn:hover { background-color: #3a232c; }
+.note { color: #6f819d; font-size: 11px; }
+.note.ok { color: #6ee7b7; }
+.note.err { color: #fca5a5; }
+.scroll, .scroll viewport { background-color: transparent; }
+scrollbar slider { background-color: #34445f; border-radius: 4px; min-width: 4px; min-height: 22px; }
+scrollbar trough { background-color: transparent; }
+"""
+
+TILE_COUNT = 6
+
+
+def fetch_json(path, timeout=1.2):
+    req = urllib.request.Request(HUB + path, headers={"Cache-Control": "no-store"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def tile_for(title):
+    title = title or "Window"
+    h = 0
+    for ch in title:
+        h = (h * 31 + ord(ch)) % 997
+    letter = (title.strip()[:1] or "?").upper()
+    if not (letter.isalnum()):
+        letter = "?"
+    return "tile%d" % (h % TILE_COUNT), letter
+
+
+def tile_hint_text(mode, n):
+    if n <= 1:
+        return "One window fills the TV"
+    if mode == "side":
+        return "Half + half, side by side" if n == 2 else "%d windows, one row" % n
+    if mode == "stack":
+        return "Half + half, top + bottom" if n == 2 else "%d windows, one column" % n
+    if n == 2:
+        return "Half + half, side by side"
+    if n == 3:
+        return "2 on top, 1 below"
+    return "Full-TV grid"
+
+
+def device_text(dev):
+    if dev == "tablet":
+        return "TABLET"
+    if dev == "phone":
+        return "PHONE"
+    return dev.upper() if dev else ""
+
+
+class ParkingTray:
+    def __init__(self):
+        self.exiting = False
+        self.fails = 0
+        self.my_wid = 0
+        self.dragging = False
+        self.drop_done = False
+        self.pending = None
+        self.tv_key = None
+        self.lap_key = None
+        self.flash_id = 0
+        self.busy = False
+        self.parked_order = []
+        self.layout_mode = "auto"
+        self.mouse_on_tv = False
+        self.win = Gtk.Window(title=WINDOW_TITLE)
+        self.win.set_default_size(540, 560)
+        self.win.set_resizable(False)
+        self.win.set_border_width(16)
+        try:
+            self.win.set_wmclass("tvcast-parking", "tvcast-parking")
+        except Exception:
+            pass
+        # Stay above normal windows so the board is always ready to drop on.
+        self.win.set_keep_above(True)
+        self.win.connect("delete-event", self.on_delete)
+        self.win.connect("map-event", self.on_geom_event)
+        self.win.connect("configure-event", self.on_geom_event)
+
+        self.style = Gtk.CssProvider()
+        self.style.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_screen(
+            Gdk.Screen.get_default(), self.style, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        self.win.add(box)
+
+        # ---- header ----
+        header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=11)
+        logo = Gtk.Label(label="TV")
+        logo.get_style_context().add_class("logo")
+        logo.set_valign(Gtk.Align.CENTER)
+        header.pack_start(logo, False, False, 0)
+        titles = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+        title = Gtk.Label(label=WINDOW_TITLE)
+        title.set_halign(Gtk.Align.START)
+        title.get_style_context().add_class("title")
+        subtitle = Gtk.Label(label="Drag windows in and out of the TV.")
+        subtitle.set_halign(Gtk.Align.START)
+        subtitle.set_line_wrap(True)
+        subtitle.set_max_width_chars(44)
+        subtitle.get_style_context().add_class("subtitle")
+        titles.pack_start(title, False, False, 0)
+        titles.pack_start(subtitle, False, False, 0)
+        header.pack_start(titles, True, True, 0)
+        self.status = Gtk.Label(label="● TV on")
+        self.status.get_style_context().add_class("status-chip")
+        self.status.set_valign(Gtk.Align.CENTER)
+        header.pack_end(self.status, False, False, 0)
+        box.pack_start(header, False, False, 0)
+
+        # ---- ON THE TV ----
+        self.tv_zone = Gtk.EventBox()
+        self.tv_zone.get_style_context().add_class("tvzone")
+        tv_inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self.tv_zone.add(tv_inner)
+        box.pack_start(self.tv_zone, False, False, 0)
+
+        tv_head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=7)
+        tv_dot = Gtk.Label(label="●")
+        tv_dot.get_style_context().add_class("zone-dot-blue")
+        tv_dot.set_valign(Gtk.Align.CENTER)
+        tv_label = Gtk.Label(label="ON THE TV")
+        tv_label.get_style_context().add_class("zone-title")
+        tv_label.set_halign(Gtk.Align.START)
+        tv_head.pack_start(tv_dot, False, False, 0)
+        tv_head.pack_start(tv_label, False, False, 0)
+        self.tv_count = Gtk.Label(label="0 windows")
+        self.tv_count.get_style_context().add_class("zone-count")
+        tv_head.pack_end(self.tv_count, False, False, 0)
+        self.mouse_btn = Gtk.Button(label="Mouse to TV")
+        self.mouse_btn.get_style_context().add_class("mousebtn")
+        self.mouse_btn.set_valign(Gtk.Align.CENTER)
+        self.mouse_btn.set_tooltip_text("Move the mouse onto the TV. Drag window edges to resize. Press Esc to return.")
+        self.mouse_btn.connect("clicked", lambda *_a: self.mouse_async())
+        tv_head.pack_end(self.mouse_btn, False, False, 0)
+        tv_inner.pack_start(tv_head, False, False, 0)
+
+        self.tile_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+        tile_lbl = Gtk.Label(label="TILES")
+        tile_lbl.get_style_context().add_class("tilelabel")
+        tile_lbl.set_valign(Gtk.Align.CENTER)
+        self.tile_bar.pack_start(tile_lbl, False, False, 0)
+        self.tile_buttons = {}
+        for mode, label, tip in (
+            ("auto", "Auto", "Best fit for the number of windows; resets custom sizes"),
+            ("side", "Side by side", "One row: half and half side by side; resets custom sizes"),
+            ("stack", "Stacked", "One column: half and half top and bottom; resets custom sizes"),
+        ):
+            btn = Gtk.Button(label=label)
+            btn.get_style_context().add_class("tilebtn")
+            btn.set_valign(Gtk.Align.CENTER)
+            btn.set_tooltip_text(tip)
+            btn.connect("clicked", lambda _b, m=mode: self.layout_async(m))
+            self.tile_buttons[mode] = btn
+            self.tile_bar.pack_start(btn, False, False, 0)
+        self.tile_hint = Gtk.Label(label="One window fills the TV")
+        self.tile_hint.get_style_context().add_class("tilehint")
+        self.tile_hint.set_valign(Gtk.Align.CENTER)
+        self.tile_hint.set_hexpand(True)
+        self.tile_hint.set_halign(Gtk.Align.END)
+        self.tile_hint.set_ellipsize(Pango.EllipsizeMode.END)
+        self.tile_bar.pack_end(self.tile_hint, True, True, 0)
+        tv_inner.pack_start(self.tile_bar, False, False, 0)
+
+        self.tv_stack = Gtk.Stack()
+        self.tv_stack.set_size_request(-1, 150)
+        self.tv_stack.set_homogeneous(True)
+        tv_inner.pack_start(self.tv_stack, False, False, 0)
+
+        tv_empty_page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        tv_empty_page.set_valign(Gtk.Align.CENTER)
+        tv_empty_page.set_halign(Gtk.Align.CENTER)
+        emptycard = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        emptycard.get_style_context().add_class("emptycard")
+        emptycard.set_valign(Gtk.Align.CENTER)
+        emptycard.set_halign(Gtk.Align.CENTER)
+        ebadge = Gtk.Label(label="TV")
+        ebadge.get_style_context().add_class("emptybadge")
+        ebadge.set_halign(Gtk.Align.CENTER)
+        etitle = Gtk.Label(label="Drop a window here")
+        etitle.get_style_context().add_class("empty-title")
+        esub = Gtk.Label(label="Drag an app window or a card from below onto the TV.")
+        esub.get_style_context().add_class("empty-sub")
+        emptycard.pack_start(ebadge, False, False, 0)
+        emptycard.pack_start(etitle, False, False, 0)
+        emptycard.pack_start(esub, False, False, 0)
+        tv_empty_page.pack_start(emptycard, False, False, 0)
+        self.tv_stack.add_named(tv_empty_page, "empty")
+
+        tv_scroller = Gtk.ScrolledWindow()
+        tv_scroller.get_style_context().add_class("scroll")
+        tv_scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        tv_scroller.set_shadow_type(Gtk.ShadowType.NONE)
+        tv_scroller.set_min_content_height(150)
+        tv_scroller.set_max_content_height(150)
+        tv_scroller.set_propagate_natural_height(False)
+        self.tv_list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=7)
+        self.tv_list.set_valign(Gtk.Align.START)
+        tv_scroller.add(self.tv_list)
+        self.tv_stack.add_named(tv_scroller, "list")
+        self.tv_stack.set_visible_child_name("empty")
+
+        self._setup_drop_target(self.tv_zone, "tv")
+
+        # ---- ON THIS LAPTOP ----
+        self.laptop_zone = Gtk.EventBox()
+        self.laptop_zone.get_style_context().add_class("laptopzone")
+        lap_inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self.laptop_zone.add(lap_inner)
+        box.pack_start(self.laptop_zone, False, False, 0)
+
+        lap_head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=7)
+        lap_dot = Gtk.Label(label="●")
+        lap_dot.get_style_context().add_class("zone-dot-green")
+        lap_dot.set_valign(Gtk.Align.CENTER)
+        lap_label = Gtk.Label(label="ON THIS LAPTOP")
+        lap_label.get_style_context().add_class("lap-title")
+        lap_label.set_halign(Gtk.Align.START)
+        lap_head.pack_start(lap_dot, False, False, 0)
+        lap_head.pack_start(lap_label, False, False, 0)
+        self.lap_count = Gtk.Label(label="0 windows")
+        self.lap_count.get_style_context().add_class("zone-count")
+        lap_head.pack_end(self.lap_count, False, False, 0)
+        lap_inner.pack_start(lap_head, False, False, 0)
+
+        self.lap_stack = Gtk.Stack()
+        self.lap_stack.set_size_request(-1, 160)
+        self.lap_stack.set_homogeneous(True)
+        lap_inner.pack_start(self.lap_stack, False, False, 0)
+
+        lap_empty_page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        lap_empty_page.set_valign(Gtk.Align.CENTER)
+        lap_empty_page.set_halign(Gtk.Align.CENTER)
+        self.lap_empty_title = Gtk.Label(label="Looking for windows…")
+        self.lap_empty_title.get_style_context().add_class("empty-title")
+        self.lap_empty_sub = Gtk.Label(label="")
+        self.lap_empty_sub.get_style_context().add_class("empty-sub")
+        lap_empty_page.pack_start(self.lap_empty_title, False, False, 0)
+        lap_empty_page.pack_start(self.lap_empty_sub, False, False, 0)
+        self.lap_stack.add_named(lap_empty_page, "empty")
+
+        lap_scroller = Gtk.ScrolledWindow()
+        lap_scroller.get_style_context().add_class("scroll")
+        lap_scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        lap_scroller.set_shadow_type(Gtk.ShadowType.NONE)
+        lap_scroller.set_min_content_height(160)
+        lap_scroller.set_max_content_height(160)
+        lap_scroller.set_propagate_natural_height(False)
+        self.lap_list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=7)
+        self.lap_list.set_valign(Gtk.Align.START)
+        lap_scroller.add(self.lap_list)
+        self.lap_stack.add_named(lap_scroller, "list")
+        self.lap_stack.set_visible_child_name("empty")
+
+        self._setup_drop_target(self.laptop_zone, "lap")
+
+        # ---- footer ----
+        footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.note = Gtk.Label(label=DEFAULT_NOTE)
+        self.note.get_style_context().add_class("note")
+        self.note.set_halign(Gtk.Align.START)
+        self.note.set_hexpand(True)
+        self.note.set_ellipsize(Pango.EllipsizeMode.END)
+        self.note.set_max_width_chars(56)
+        footer.pack_start(self.note, True, True, 0)
+        self.unpark_all_btn = Gtk.Button(label="Unpark all")
+        self.unpark_all_btn.get_style_context().add_class("rowbtn")
+        self.unpark_all_btn.get_style_context().add_class("dangerbtn")
+        self.unpark_all_btn.set_valign(Gtk.Align.CENTER)
+        self.unpark_all_btn.connect("clicked", lambda *_a: self.unpark_async(None))
+        footer.pack_end(self.unpark_all_btn, False, False, 0)
+        box.pack_start(footer, False, False, 0)
+
+        screen = Gdk.Screen.get_default()
+        sw, sh = screen.get_width(), screen.get_height()
+        w, h = 540, 520
+        self.win.move(max(12, sw - w - 28), max(48, sh - h - 64))
+
+        box.show_all()
+        self.render([], [], {"mode": "auto"})
+        self.win.show_all()
+        GLib.timeout_add(300, self.write_geom_once)
+        GLib.timeout_add(500, self.poll)
+
+    # ---- geometry ----
+    def on_geom_event(self, *_args):
+        if not self.exiting:
+            GLib.timeout_add(110, self.write_geom_once)
+        return False
+
+    def write_geom_once(self):
+        self.write_geometry()
+        return False
+
+    def write_geometry(self):
+        if self.exiting:
+            return
+        try:
+            gdkwin = self.win.get_window()
+            if gdkwin is None:
+                return
+            xid = int(gdkwin.get_xid())
+            self.my_wid = xid
+            d = XDisplay.Display(os.environ.get("DISPLAY", ":0"))
+            try:
+                w = d.create_resource_object("window", xid)
+                p = w.translate_coords(d.screen().root, 0, 0)
+                g = w.get_geometry()
+                x, y = int(-p.x), int(-p.y)
+                ww, hh = int(g.width), int(g.height)
+            finally:
+                d.close()
+            data = {"x": x, "y": y, "w": ww, "h": hh, "wid": xid}
+            # Absolute rectangle of the TV drop area inside the panel.
+            try:
+                res = self.tv_zone.translate_coordinates(self.win, 0, 0)
+                if len(res) == 3:
+                    ok, zx, zy = res
+                else:
+                    ok, (zx, zy) = True, res
+                alloc = self.tv_zone.get_allocation()
+                if ok and alloc.width >= 40 and alloc.height >= 40:
+                    data["tv"] = [
+                        int(x + zx), int(y + zy),
+                        int(alloc.width), int(alloc.height),
+                    ]
+            except Exception:
+                pass
+            os.makedirs(CACHE_DIR, exist_ok=True)
+            tmp = TRAY_FILE + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(data, f)
+            os.replace(tmp, TRAY_FILE)
+        except Exception:
+            pass
+
+    # ---- rendering ----
+    def _pointer_root(self):
+        try:
+            d = XDisplay.Display(os.environ.get("DISPLAY", ":0"))
+            try:
+                q = d.screen().root.query_pointer()
+                return int(q.root_x), int(q.root_y)
+            finally:
+                d.close()
+        except Exception:
+            return None
+
+    def _tv_rect_root(self):
+        try:
+            gdkwin = self.win.get_window()
+            if gdkwin is None:
+                return None
+            d = XDisplay.Display(os.environ.get("DISPLAY", ":0"))
+            try:
+                w = d.create_resource_object("window", int(gdkwin.get_xid()))
+                p = w.translate_coords(d.screen().root, 0, 0)
+                wx, wy = int(-p.x), int(-p.y)
+            finally:
+                d.close()
+            res = self.tv_zone.translate_coordinates(self.win, 0, 0)
+            if len(res) == 3:
+                ok, zx, zy = res
+            else:
+                ok, (zx, zy) = True, res
+            alloc = self.tv_zone.get_allocation()
+            if ok and alloc.width > 0 and alloc.height > 0:
+                return (wx + int(zx), wy + int(zy), int(alloc.width), int(alloc.height))
+        except Exception:
+            pass
+        return None
+
+    def _clear(self, container):
+        for child in container.get_children():
+            child.destroy()
+
+    def _make_tile(self, title):
+        cls, letter = tile_for(title)
+        tile = Gtk.Label(label=letter)
+        tile.get_style_context().add_class("tile")
+        tile.get_style_context().add_class(cls)
+        tile.set_valign(Gtk.Align.CENTER)
+        tile.set_halign(Gtk.Align.CENTER)
+        return tile
+
+    def _make_grip(self):
+        grip = Gtk.Label(label="⋮⋮")
+        grip.get_style_context().add_class("grip")
+        grip.set_valign(Gtk.Align.CENTER)
+        return grip
+
+    def _setup_drop_target(self, widget, kind):
+        widget.drag_dest_set(
+            Gtk.DestDefaults.ALL,
+            [Gtk.TargetEntry.new("text/plain", 0, 0)],
+            Gdk.DragAction.MOVE,
+        )
+        if kind == "tv":
+            widget.connect("drag-motion", self.on_tv_motion)
+            widget.connect("drag-data-received", self.on_tv_data)
+        else:
+            widget.connect("drag-motion", self.on_lap_motion)
+            widget.connect("drag-data-received", self.on_lap_data)
+        widget.connect("drag-leave", self.on_zone_leave)
+
+    def _make_row(self, title, payload, button_text, button_cls, button_cb, dev="", move_cb=None, can_prev=False, can_next=False):
+        row = Gtk.EventBox()
+        row.get_style_context().add_class("row")
+        row.get_style_context().add_class("tvrow" if payload.startswith("unpark:") else "laprow")
+        hb = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        hb.pack_start(self._make_grip(), False, False, 0)
+        hb.pack_start(self._make_tile(title), False, False, 0)
+        lbl = Gtk.Label(label=title)
+        lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        lbl.set_max_width_chars(24)
+        lbl.set_hexpand(True)
+        lbl.set_halign(Gtk.Align.START)
+        lbl.get_style_context().add_class("rowtitle")
+        lbl.set_tooltip_text(title)
+        hb.pack_start(lbl, True, True, 0)
+        if dev:
+            db = Gtk.Label(label=dev)
+            db.get_style_context().add_class("devb")
+            db.set_valign(Gtk.Align.CENTER)
+            hb.pack_start(db, False, False, 0)
+        btn = Gtk.Button(label=button_text)
+        btn.get_style_context().add_class("rowbtn")
+        if button_cls:
+            btn.get_style_context().add_class(button_cls)
+        btn.set_valign(Gtk.Align.CENTER)
+        btn.set_tooltip_text("Unpark: take this window off the TV" if payload.startswith("unpark:") else "Show this window on the TV")
+        btn.connect("clicked", lambda _b: button_cb())
+        hb.pack_end(btn, False, False, 0)
+        if move_cb is not None:
+            next_btn = Gtk.Button(label="▶")
+            next_btn.get_style_context().add_class("rowbtn")
+            next_btn.get_style_context().add_class("movebtn")
+            next_btn.set_valign(Gtk.Align.CENTER)
+            next_btn.set_sensitive(can_next)
+            next_btn.set_tooltip_text("Move later in the tiles")
+            next_btn.connect("clicked", lambda _b: move_cb(1))
+            hb.pack_end(next_btn, False, False, 0)
+            prev_btn = Gtk.Button(label="◀")
+            prev_btn.get_style_context().add_class("rowbtn")
+            prev_btn.get_style_context().add_class("movebtn")
+            prev_btn.set_valign(Gtk.Align.CENTER)
+            prev_btn.set_sensitive(can_prev)
+            prev_btn.set_tooltip_text("Move earlier in the tiles")
+            prev_btn.connect("clicked", lambda _b: move_cb(-1))
+            hb.pack_end(prev_btn, False, False, 0)
+        row.add(hb)
+        row.set_tooltip_text("Drag this card into the TV area" if payload.startswith("park:") else "Drag this card down to the laptop area")
+        row.drag_source_set(
+            Gdk.ModifierType.BUTTON1_MASK,
+            [Gtk.TargetEntry.new("text/plain", 0, 0)],
+            Gdk.DragAction.MOVE,
+        )
+        row.connect("drag-data-get", self.on_drag_data, payload)
+        row.connect("drag-begin", self.on_drag_begin)
+        row.connect("drag-end", self.on_drag_end, payload)
+        # Rows have their own event windows. Make each card a drop target too
+        # so a drop anywhere inside a zone works, including over a card.
+        self._setup_drop_target(row, "tv" if payload.startswith("unpark:") else "lap")
+        return row
+
+    def render(self, parked, laptop, layout=None, mouse_on_tv=False):
+        layout = layout or {"mode": "auto"}
+        mode = layout.get("mode") if layout.get("mode") in ("auto", "side", "stack") else "auto"
+        self.layout_mode = mode
+        self.pending = (parked, laptop, layout, bool(mouse_on_tv))
+        if self.dragging:
+            return
+        self.pending = None
+        was_mouse_on_tv = bool(self.mouse_on_tv)
+        self.mouse_on_tv = bool(mouse_on_tv)
+        if was_mouse_on_tv and not self.mouse_on_tv and not self.busy:
+            self.flash("Mouse is back on the laptop.", "ok")
+        tv_key = json.dumps(parked, sort_keys=True)
+        lap_key = json.dumps(laptop, sort_keys=True)
+        n_tv = len(parked)
+        n_lap = len(laptop)
+        self.tv_count.set_text("%d window%s" % (n_tv, "" if n_tv == 1 else "s"))
+        self._update_mouse_button(n_tv)
+        self.lap_count.set_text("%d window%s" % (n_lap, "" if n_lap == 1 else "s"))
+        self.parked_order = []
+        for w in parked:
+            try:
+                self.parked_order.append(int(w.get("id")))
+            except Exception:
+                pass
+        has_rects = bool(layout.get("rects"))
+        for m, btn in self.tile_buttons.items():
+            ctx = btn.get_style_context()
+            if m == mode:
+                ctx.add_class("active")
+            else:
+                ctx.remove_class("active")
+            btn.set_sensitive(n_tv >= 2 or (m == "auto" and has_rects))
+        if has_rects:
+            self.tile_hint.set_text("Custom sizes")
+        else:
+            self.tile_hint.set_text(tile_hint_text(mode, n_tv))
+
+        if tv_key != self.tv_key:
+            self.tv_key = tv_key
+            self._clear(self.tv_list)
+            if parked:
+                for idx, w in enumerate(parked):
+                    try:
+                        wid = int(w.get("id"))
+                    except Exception:
+                        continue
+                    title = w.get("title") or "Window"
+                    dev = device_text(w.get("device") or "")
+                    move_cb = None
+                    can_prev = can_next = False
+                    if n_tv > 1:
+                        move_cb = lambda delta, wid=wid: self.move_async(wid, delta)
+                        can_prev = idx > 0
+                        can_next = idx < n_tv - 1
+                    row = self._make_row(
+                        title, "unpark:%d" % wid, "Unpark", "",
+                        lambda wid=wid: self.unpark_async(wid), dev=dev,
+                        move_cb=move_cb, can_prev=can_prev, can_next=can_next,
+                    )
+                    self.tv_list.pack_start(row, False, False, 0)
+                self.tv_stack.set_visible_child_name("list")
+                self.tv_list.show_all()
+            else:
+                self.tv_stack.set_visible_child_name("empty")
+            self.tv_list.show_all()
+            self.tv_stack.show_all()
+
+        if lap_key != self.lap_key:
+            self.lap_key = lap_key
+            self._clear(self.lap_list)
+            if laptop:
+                for w in laptop:
+                    try:
+                        wid = int(w.get("id"))
+                    except Exception:
+                        continue
+                    title = w.get("title") or "Window"
+                    row = self._make_row(
+                        title, "park:%d" % wid, "Show on TV", "showbtn",
+                        lambda wid=wid: self.park_async(wid),
+                    )
+                    self.lap_list.pack_start(row, False, False, 0)
+                self.lap_stack.set_visible_child_name("list")
+                self.lap_list.show_all()
+            else:
+                if parked:
+                    self.lap_empty_title.set_text("All other windows are on the TV")
+                    self.lap_empty_sub.set_text("Drop a TV card here or press Unpark to bring one back.")
+                else:
+                    self.lap_empty_title.set_text("No other windows on this desktop")
+                    self.lap_empty_sub.set_text("Open an app, then drag it onto the TV.")
+                self.lap_stack.set_visible_child_name("empty")
+            self.lap_list.show_all()
+            self.lap_stack.show_all()
+
+    # ---- drag and drop ----
+    def on_drag_data(self, _widget, _context, selection_data, _info, _time, payload):
+        try:
+            selection_data.set_text(payload, -1)
+        except Exception:
+            pass
+
+    def on_drag_begin(self, widget, _context):
+        self.dragging = True
+        self.drop_done = False
+        try:
+            widget.set_opacity(0.55)
+        except Exception:
+            pass
+
+    def on_drag_end(self, widget, _context, payload=""):
+        self.dragging = False
+        handled = self.drop_done
+        self.drop_done = False
+        try:
+            widget.set_opacity(1.0)
+        except Exception:
+            pass
+        for zone in (self.tv_zone, self.laptop_zone):
+            try:
+                zone.get_style_context().remove_class("over")
+            except Exception:
+                pass
+        # A TV card dropped anywhere outside the TV area (for example on the
+        # desktop) goes back to the laptop, just like dropping it below.
+        if payload.startswith("unpark:") and not handled:
+            wid = payload[7:].strip()
+            ptr = self._pointer_root()
+            zone = self._tv_rect_root()
+            inside = bool(
+                ptr and zone and zone[0] <= ptr[0] < zone[0] + zone[2]
+                and zone[1] <= ptr[1] < zone[1] + zone[3]
+            )
+            if ptr is not None and not inside and wid.isdigit():
+                self.unpark_async(wid)
+        if self.pending is not None and not self.dragging:
+            parked, laptop, layout, mouse_on_tv = self.pending
+            GLib.idle_add(self._render_pending, parked, laptop, layout, mouse_on_tv)
+
+    def _render_pending(self, parked, laptop, layout=None, mouse_on_tv=False):
+        if not self.exiting and not self.dragging:
+            self.render(parked, laptop, layout, mouse_on_tv)
+        return False
+
+    def _update_mouse_button(self, n_tv):
+        try:
+            active = bool(self.mouse_on_tv)
+            self.mouse_btn.set_label("Return mouse (Esc)" if active else "Mouse to TV")
+            self.mouse_btn.set_sensitive(bool(n_tv) or active)
+            if active:
+                tip = "Mouse is on the TV. Drag window edges to resize. Press Esc to return it to the laptop."
+            elif n_tv:
+                tip = "Move the mouse onto the TV. Drag window edges to resize. Press Esc to return."
+            else:
+                tip = "Put a window on the TV first."
+            self.mouse_btn.set_tooltip_text(tip)
+            ctx = self.mouse_btn.get_style_context()
+            if active:
+                ctx.add_class("active")
+            else:
+                ctx.remove_class("active")
+            if active and not self.flash_id and not self.busy:
+                active_note = "Drag edges to resize. Press Esc to return."
+                if self.note.get_text() != active_note:
+                    self.note.set_text(active_note)
+                    self.note.set_tooltip_text(tip)
+            elif not active and not self.flash_id and not self.busy:
+                if self.note.get_text() != DEFAULT_NOTE:
+                    self.note.set_text(DEFAULT_NOTE)
+                    self.note.set_tooltip_text(DEFAULT_NOTE)
+        except Exception:
+            pass
+
+    def _payload(self, data):
+        try:
+            raw = data.get_data()
+            if isinstance(raw, bytes):
+                return raw.decode("utf-8", "replace").strip()
+            if isinstance(raw, str):
+                return raw.strip()
+            return (data.get_text() or "").strip()
+        except Exception:
+            return ""
+
+    def on_tv_motion(self, _widget, _context, _x, _y, _time):
+        self.tv_zone.get_style_context().add_class("over")
+        return False
+
+    def on_lap_motion(self, _widget, _context, _x, _y, _time):
+        self.laptop_zone.get_style_context().add_class("over")
+        return False
+
+    def on_zone_leave(self, _widget, _context, _time):
+        self.tv_zone.get_style_context().remove_class("over")
+        self.laptop_zone.get_style_context().remove_class("over")
+        return True
+
+    def on_tv_data(self, _widget, context, _x, _y, data, _info, time):
+        self.tv_zone.get_style_context().remove_class("over")
+        payload = self._payload(data)
+        ok = False
+        if payload.startswith("park:"):
+            wid = payload[5:].strip()
+            if wid.isdigit():
+                self.park_async(wid)
+                ok = True
+        if ok:
+            self.drop_done = True
+        try:
+            Gtk.drag_finish(context, ok, False, time)
+        except Exception:
+            pass
+
+    def on_lap_data(self, _widget, context, _x, _y, data, _info, time):
+        self.laptop_zone.get_style_context().remove_class("over")
+        payload = self._payload(data)
+        ok = False
+        if payload.startswith("unpark:"):
+            wid = payload[7:].strip()
+            if wid.isdigit():
+                self.unpark_async(wid)
+                ok = True
+        if ok:
+            self.drop_done = True
+        try:
+            Gtk.drag_finish(context, ok, False, time)
+        except Exception:
+            pass
+
+    # ---- feedback and hub calls ----
+    def flash(self, text, kind=""):
+        try:
+            if self.flash_id:
+                GLib.source_remove(self.flash_id)
+                self.flash_id = 0
+            ctx = self.note.get_style_context()
+            for cls in ("ok", "err"):
+                ctx.remove_class(cls)
+            if kind:
+                ctx.add_class(kind)
+            self.note.set_text(text)
+            self.note.set_tooltip_text(text)
+            self.flash_id = GLib.timeout_add(3400, self.reset_note)
+        except Exception:
+            pass
+
+    def reset_note(self):
+        self.flash_id = 0
+        try:
+            ctx = self.note.get_style_context()
+            for cls in ("ok", "err"):
+                ctx.remove_class(cls)
+            text = (
+                "Mouse is on the TV. Press Esc to return it to the laptop."
+                if self.mouse_on_tv else DEFAULT_NOTE
+            )
+            self.note.set_text(text)
+            self.note.set_tooltip_text(text)
+        except Exception:
+            pass
+        return False
+
+    def _call_async(self, path, pending_text):
+        if self.busy:
+            return
+        self.busy = True
+        self.flash(pending_text)
+
+        def work():
+            ok = False
+            message = ""
+            try:
+                with urllib.request.urlopen(HUB + path, timeout=9) as r:
+                    data = json.loads(r.read().decode("utf-8"))
+                ok = bool(data.get("ok"))
+                message = data.get("message") or data.get("error") or ""
+            except Exception:
+                message = "Cannot reach the hub. Try again."
+            GLib.idle_add(self._call_done, ok, message)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _call_done(self, ok, message):
+        self.busy = False
+        if ok:
+            self.flash(message or "Done.", "ok")
+        else:
+            self.flash(message or "Could not do that.", "err")
+        if not self.exiting:
+            self.poll()
+        return False
+
+    def unpark_async(self, wid):
+        if wid is None:
+            self._call_async("/api/unpark?all=1", "Taking all TV windows off the TV…")
+        else:
+            self._call_async(
+                "/api/unpark?wid=" + urllib.parse.quote(str(wid)),
+                "Taking the window off the TV…",
+            )
+
+    def park_async(self, wid):
+        self._call_async(
+            "/api/park?wid=" + urllib.parse.quote(str(wid)),
+            "Putting the window on the TV…",
+        )
+
+    def layout_async(self, mode):
+        if self.busy:
+            return
+        self._call_async(
+            "/api/layout?mode=" + urllib.parse.quote(str(mode)),
+            "Changing the tile layout…",
+        )
+
+    def mouse_async(self):
+        if self.busy:
+            return
+        if self.mouse_on_tv:
+            self._call_async("/api/mouse?action=laptop", "Returning the mouse to the laptop…")
+        else:
+            self._call_async("/api/mouse?action=tv", "Moving the mouse to the TV…")
+
+    def move_async(self, wid, delta):
+        if self.busy:
+            return
+        try:
+            ids = [int(x) for x in self.parked_order]
+            i = ids.index(int(wid))
+        except Exception:
+            return
+        j = i + delta
+        if j < 0 or j >= len(ids):
+            return
+        ids[i], ids[j] = ids[j], ids[i]
+        self._call_async(
+            "/api/layout?order=" + ",".join(str(x) for x in ids),
+            "Reordering the tiles…",
+        )
+
+    def poll_now(self):
+        if not self.exiting:
+            self.poll()
+        return False
+
+    def poll(self):
+        if self.exiting:
+            return False
+        try:
+            # One light hub call. Do not poll /api/status here: it asks the TV
+            # and runs ADB, which is too heavy for a twice-a-second poll.
+            park = fetch_json("/api/parking")
+            if not (park.get("ok") and park.get("active")):
+                raise RuntimeError("TV cast is not in 2nd screen mode")
+        except Exception:
+            self.fails += 1
+            if self.fails >= 6:
+                self.quit()
+                return False
+            return True
+        self.fails = 0
+        self.render(
+            park.get("windows") or [],
+            park.get("laptop") or [],
+            park.get("layout") or {"mode": "auto"},
+            bool(park.get("mouse_on_tv")),
+        )
+        return True
+
+    # ---- exit ----
+    def on_delete(self, *_args):
+        self.quit()
+        return True
+
+    def _signal_quit(self):
+        self.quit()
+        return False
+
+    def quit(self):
+        if self.exiting:
+            return
+        self.exiting = True
+        try:
+            with open(TRAY_FILE) as f:
+                data = json.load(f)
+            if int(data.get("wid") or 0) == self.my_wid:
+                os.remove(TRAY_FILE)
+        except Exception:
+            pass
+        try:
+            Gtk.main_quit()
+        except Exception:
+            pass
+
+
+def main():
+    tray = ParkingTray()
+    signal.signal(signal.SIGTERM, lambda *_a: GLib.idle_add(tray._signal_quit))
+    signal.signal(signal.SIGINT, lambda *_a: GLib.idle_add(tray._signal_quit))
+    Gtk.main()
+    try:
+        Gtk.StyleContext.remove_provider_for_screen(Gdk.Screen.get_default(), tray.style)
+    except Exception:
+        pass
+
+
+if __name__ == "__main__":
+    main()
