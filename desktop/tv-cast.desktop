@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=TV Cast
+GenericName=Cast screen to TV
+Comment=Send this laptop screen and phone to the Samsung TV
+Exec=sh -c 'exec "$HOME/.local/bin/tv-cast-gui"'
+Icon=video-display
+Terminal=false
+Categories=AudioVideo;Network;Utility;
+Keywords=cast;tv;mirror;samsung;screen;phone;
+StartupNotify=false

@@ -39,7 +39,9 @@ for the TV, with windows you can park on it and use with the mouse.
   - `bin/tvcast-phone-setup`: installs the Android app over ADB when a phone is
     connected.
   - `android/`: source of the small Android remote app (a WebView plus a quick
-    settings tile). It finds the laptop with mDNS (`_tvcast._tcp`).
+    settings tile) and `android/build.sh` to build and sign it. It finds the
+    laptop with mDNS (`_tvcast._tcp`).
+- **`desktop/`**: launcher entries for the TV Cast window and the hub page.
 - **`bin/tv-cast`**: command-line tool to cast the laptop screen to a Samsung
   DLNA TV through Hezarfen Cast.
 
@@ -95,7 +97,8 @@ sudo apt install python3-xlib python3-pil python3-gi gir1.2-gtk-3.0 ffmpeg wmctr
             ~/.local/bin/tv-cast-parking ~/.local/bin/tvcast-mdns ~/.local/bin/tvcast-phone-setup
    ```
 
-4. Optional: install the user services for the hub and the local name.
+4. Install the user services for the hub and the local name. The TV Parking
+   panel uses the hub, so the hub must run before you open the panel.
 
    ```bash
    mkdir -p ~/.config/systemd/user
@@ -105,8 +108,18 @@ sudo apt install python3-xlib python3-pil python3-gi gir1.2-gtk-3.0 ffmpeg wmctr
    ```
 
    The hub unit uses `DISPLAY=:0`. Change it or add `XAUTHORITY=...` if your
-   desktop uses another display or X authority file.
-5. Restart Hezarfen Cast's daemon:
+   desktop uses another display or X authority file. You can also skip the
+   unit and run `tv-cast-hub` in a terminal.
+5. Optional: install the desktop launchers.
+
+   ```bash
+   mkdir -p ~/.local/share/applications
+   cp desktop/tv-cast.desktop desktop/tv-cast-remote.desktop ~/.local/share/applications/
+   ```
+
+   The remote launcher opens the hub page in Chrome in app mode. Set
+   `BROWSER` to use another Chromium-based browser.
+6. Restart Hezarfen Cast's daemon:
 
    ```bash
    systemctl --user restart hezarfen-daemon.service
@@ -123,7 +136,9 @@ sudo apt install python3-xlib python3-pil python3-gi gir1.2-gtk-3.0 ffmpeg wmctr
    The TV shows the 1920x1080 TV frame. On the laptop, the frame window is
    called "Hezarfen 2nd Screen — TV background" and can be minimized.
 2. Open the control hub at `http://tvcast.local:8990` (or
-   `http://127.0.0.1:8990`), or open the TV Parking panel:
+   `http://127.0.0.1:8990`). The hub must be running: the TV Parking panel
+   talks to it. Then open the TV Parking panel in a terminal, or with the TV
+   Cast Remote launcher:
 
    ```bash
    tv-cast-parking
@@ -131,7 +146,7 @@ sudo apt install python3-xlib python3-pil python3-gi gir1.2-gtk-3.0 ffmpeg wmctr
 
 3. Drag a window onto the TV area, or press **Show on TV**. It is now on the TV
    and disappears from the laptop screen.
-4. Press **Mouse on TV** in the TV Parking panel. Move the mouse and drag
+4. Press **Mouse to TV** in the TV Parking panel. Move the mouse and drag
    window edges or corners to resize. Press **Esc** to bring the mouse back.
 5. Press **Unpark** (or drag a card back down) to return a window to the
    laptop at its old place and size. Stop the cast with `tv-cast stop`.
@@ -157,8 +172,19 @@ so other front ends can drive it.
 The source in `android/` is a single activity (`MainActivity.java`) and a
 quick settings tile (`CastTileService.java`). The package is
 `local.tvcast.remote`. It talks to the hub over the local network and finds
-the laptop with mDNS (`_tvcast._tcp`). Build it with the Android SDK build
-tools and sign it with your own key. Do not commit signing keys or APKs.
+the laptop with mDNS (`_tvcast._tcp`).
+
+To build and sign the app:
+
+```bash
+android/build.sh
+```
+
+The script needs the Android SDK (build-tools and a platform, `android-34` by
+default) and a JDK. It reads the SDK path from `ANDROID_HOME` (default
+`~/Android/Sdk`). The output is `android/build/tvcast.apk`. If you do not set
+`KEYSTORE`, it makes a local debug key in `android/build/debug.keystore`. Use
+your own release key for anything you share, and do not commit keys or APKs.
 
 ## License
 

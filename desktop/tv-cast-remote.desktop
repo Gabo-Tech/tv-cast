@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=TV Cast Remote
+Comment=One-tap buttons for TV Cast on this Wi-Fi
+Exec=sh -c 'exec "${BROWSER:-google-chrome}" --app=http://tvcast.local:8990/ --class=TVcastRemote'
+Icon=video-display
+Terminal=false
+Categories=AudioVideo;Network;Utility;
+StartupNotify=false

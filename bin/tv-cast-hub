@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Always-on TV Cast hub.
 
 Listens on port 8990 and serves a small remote page at http://tvcast.local:8990
@@ -40,7 +41,8 @@ _GDM_AUTH = f"/run/user/{os.getuid()}/gdm/Xauthority"
 if not XENV.get("XAUTHORITY") and os.path.exists(_GDM_AUTH):
     XENV["XAUTHORITY"] = _GDM_AUTH
 os.environ.setdefault("DISPLAY", XENV["DISPLAY"])
-os.environ.setdefault("XAUTHORITY", XENV["XAUTHORITY"])
+if XENV.get("XAUTHORITY"):
+    os.environ.setdefault("XAUTHORITY", XENV["XAUTHORITY"])
 
 _SKIP_WIN_TYPES = (
     "_NET_WM_WINDOW_TYPE_DOCK",

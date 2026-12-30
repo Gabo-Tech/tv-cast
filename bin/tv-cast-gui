@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
 """TV Cast - small desktop window to send the laptop screen (and the phone) to the Samsung TV."""
 import os
 import re

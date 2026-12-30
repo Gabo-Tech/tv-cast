@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Cast this laptop's screen + sound to the Samsung TV (DLNA renderer on port 9197).
 
 Usage: tv-cast start [mirror|extend]|stop|status|show|hide
@@ -26,7 +27,8 @@ HEZ = "org.hezarfen.Cast1"
 PATH = "/org/hezarfen/Cast1"
 PORT = 8989
 DMR_PORT = 9197
-MONITORS = {"mirror": "eDP", "extend": "extend-ws2"}
+MODES = ("mirror", "extend")
+MONITORS = {"extend": "extend-ws2"}
 CACHE_DIR = os.path.join(os.path.expanduser("~"), ".config", "hezarfen-cast")
 CACHE_FILE = os.path.join(CACHE_DIR, "tv.json")
 
@@ -135,13 +137,39 @@ def soap(tv, action, inner):
         return r.read().decode(errors="ignore")
 
 
+def primary_monitor_id():
+    """Return the primary monitor id from Hezarfen's GetMonitors list."""
+    try:
+        out = dbus("GetMonitors")
+        for block in re.findall(r"\{[^{}]*\}", out):
+            if "'primary': <true>" in block:
+                m = re.search(r"'id': <'([^']+)'>", block)
+                if m:
+                    return m.group(1)
+    except Exception:
+        pass
+    # Fallback: read the primary monitor name from xrandr.
+    try:
+        out = subprocess.run(
+            ["xrandr", "--listmonitors"], capture_output=True, text=True, timeout=2
+        ).stdout
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) >= 4 and parts[0].endswith(":") and "*" in parts[1]:
+                return parts[3]
+    except Exception:
+        pass
+    return "eDP"
+
+
 def start(tv, mode="mirror"):
-    if mode not in MONITORS:
+    if mode not in MODES:
         print("Unknown mode. Use 'mirror' or 'extend'.")
         return 2
     local = lan_ip()
+    monitor = MONITORS.get(mode) or primary_monitor_id()
     dbus("StopCast")
-    dbus("SetConfig", MONITORS[mode], "true", "1080p60")
+    dbus("SetConfig", monitor, "true", "1080p60")
     out = dbus("StartCast", "web-receiver")
     if not out.startswith("((true"):
         print("Hezarfen could not start the stream:", out.strip())
@@ -243,7 +271,7 @@ def main():
     mode = "mirror"
     if action == "start" and len(sys.argv) > 2:
         mode = sys.argv[2]
-        if mode not in MONITORS:
+        if mode not in MODES:
             print("Unknown mode. Use 'mirror' or 'extend'.")
             return 2
     if action == "show":

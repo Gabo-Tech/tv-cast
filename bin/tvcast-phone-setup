@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Finish the phone setup automatically as soon as its ADB is reachable
 # (Wireless debugging on, same Wi-Fi, or USB cable plugged in).
 # Set TV_PHONE_SERIAL to pick one device when several are connected.
